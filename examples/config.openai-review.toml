@@ -1,0 +1,33 @@
+# Background review via any OpenAI-compatible gateway (OpenAI, LiteLLM, Ollama, vLLM)
+
+[review]
+enabled = true
+interval_user_turns = 10
+route = "explicit_http"
+max_input_tokens = 12000
+max_output_tokens = 800
+
+[review.explicit_http]
+# Use "openai-responses" for /v1/responses, or "openai-chat" for /v1/chat/completions
+api_format = "openai-responses"
+base_url = "https://api.openai.com/v1"
+model = "gpt-4.1-mini"
+# Read API key from environment variable (first) or chmod 0600 file (second)
+api_key_env = "BTW_MEMORY_REVIEW_API_KEY"
+api_key_file = ""
+timeout_sec = 45
+
+[budgets]
+user_chars = 1375
+project_chars = 2200
+chat_chars = 1500
+
+[archive]
+allow_tool_excerpts = false
+excluded_projects = []
+registered_workspaces = []
+
+[search]
+limit = 5
+max_window = 5
+max_snippet_chars = 400

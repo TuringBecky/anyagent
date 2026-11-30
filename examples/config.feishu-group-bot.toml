@@ -1,0 +1,41 @@
+# Per-bot isolated configuration for a multi-user Feishu/Lark group bot (e.g. via Botmux)
+# Place at <bot-workspace>/.btw-memory/config.toml
+
+[review]
+enabled = true
+interval_user_turns = 10
+route = "explicit_http"
+max_input_tokens = 12000
+max_output_tokens = 800
+
+[review.explicit_http]
+api_format = "openai-responses"
+base_url = "https://your-litellm-gateway.example.com/v1"
+model = "your-model-id"
+api_key_env = "BTW_MEMORY_REVIEW_API_KEY"
+api_key_file = "/path/to/bot-workspace/.btw-memory/review.key"
+timeout_sec = 45
+
+[budgets]
+user_chars = 1375
+project_chars = 2200
+chat_chars = 1500
+
+[archive]
+allow_tool_excerpts = false
+excluded_projects = []
+# Non-git bot workspaces can be registered explicitly (or run `git init` in the workspace)
+registered_workspaces = []
+
+[search]
+limit = 5
+max_window = 5
+max_snippet_chars = 400
+
+[identity]
+local_actor_id = "owner"
+# Unify the bot owner's local CLI and P2P DM personal preferences
+owner_open_ids = ["on_example_owner_id"]
+owner_emails = ["alice@example.com"]
+# CRITICAL for multi-user groups: never inject private personal memories into shared group system prompts
+group_inject_user_memory = false

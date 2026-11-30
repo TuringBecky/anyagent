@@ -1,0 +1,23 @@
+# Minimal zero-LLM configuration
+# On-the-spot memory, session-start frozen snapshots, and FTS5 history search
+# all work at zero extra LLM cost. Background review is disabled.
+
+[review]
+enabled = false
+interval_user_turns = 10
+route = "disabled"
+
+[budgets]
+user_chars = 1375
+project_chars = 2200
+chat_chars = 1500
+
+[archive]
+allow_tool_excerpts = false
+excluded_projects = []
+registered_workspaces = []
+
+[search]
+limit = 5
+max_window = 5
+max_snippet_chars = 400
