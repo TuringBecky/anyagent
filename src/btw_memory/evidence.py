@@ -143,15 +143,23 @@ def contains_secret(text: str) -> bool:
     return False
 
 
-def matches_privacy_deny(text: str, cfg: Config | None) -> bool:
-    """Check configurable [privacy] deny_keywords and deny_patterns (case-insensitive)."""
-    if not text or cfg is None:
+def matches_privacy_deny(
+    text: str,
+    cfg: Config | None,
+    *,
+    extra_keywords: tuple[str, ...] = (),
+    extra_patterns: tuple[str, ...] = (),
+) -> bool:
+    """Check static [privacy] and dynamic DB deny_keywords/deny_patterns (case-insensitive)."""
+    if not text:
         return False
     low = text.lower()
-    for kw in cfg.privacy.deny_keywords:
+    all_kw = (*(cfg.privacy.deny_keywords if cfg is not None else ()), *extra_keywords)
+    for kw in all_kw:
         if kw and kw.lower() in low:
             return True
-    for pat_str in cfg.privacy.deny_patterns:
+    all_pat = (*(cfg.privacy.deny_patterns if cfg is not None else ()), *extra_patterns)
+    for pat_str in all_pat:
         if not pat_str:
             continue
         try:
@@ -162,11 +170,17 @@ def matches_privacy_deny(text: str, cfg: Config | None) -> bool:
     return False
 
 
-def check_content_policy(text: str, cfg: Config | None = None) -> tuple[bool, str]:
+def check_content_policy(
+    text: str,
+    cfg: Config | None = None,
+    *,
+    extra_keywords: tuple[str, ...] = (),
+    extra_patterns: tuple[str, ...] = (),
+) -> tuple[bool, str]:
     """Return (allowed, reject_code)."""
     if contains_secret(text):
         return False, "SECRET_REJECTED"
-    if matches_privacy_deny(text, cfg):
+    if matches_privacy_deny(text, cfg, extra_keywords=extra_keywords, extra_patterns=extra_patterns):
         return False, "POLICY_REJECTED"
     return True, ""
 

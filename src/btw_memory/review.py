@@ -11,7 +11,8 @@ import urllib.error
 import urllib.request
 
 from .config import Config, resolve_review_api_key
-from .evidence import check_content_policy, validate_memory_key, verify_evidence_in_session
+from .evidence import validate_memory_key, verify_evidence_in_session
+from .policy import check_effective_content_policy, is_group_project_write_isolated, resolve_effective_channel_state
 from .project import make_chat_scope, make_context_scope, make_project_scope, make_user_scope
 from .store import MemoryStore, now_ms
 from .tools import _calc_scope_chars
@@ -328,10 +329,10 @@ def _apply_review_ops(
         if scope not in ("user", "project", "context", "chat") or not validate_memory_key(key):
             conflicts += 1
             continue
-        if store.cfg.contexts.isolate_group_project_writes and sess["chat_type"] == "group" and scope == "project":
+        if is_group_project_write_isolated(con, store.cfg, sess["project"]) and sess["chat_type"] == "group" and scope == "project":
             conflicts += 1
             continue
-        allowed, _reject = check_content_policy(value, store.cfg)
+        allowed, _reject = check_effective_content_policy(value, store.cfg, con, sess["project"])
         if not value or len(value) > 500 or not allowed:
             conflicts += 1
             continue
@@ -364,10 +365,17 @@ def _apply_review_ops(
             scope_id = make_project_scope(sess["project"])
             budget = store.cfg.budgets.project_chars
         elif scope == "context":
-            if not sess["context_id"]:
+            eff_ctx, is_muted = resolve_effective_channel_state(
+                con,
+                store.cfg,
+                project=sess["project"],
+                chat_id=sess["chat_id"],
+                explicit_context_id=sess["context_id"],
+            )
+            if not eff_ctx or (is_muted and sess["chat_type"] == "group"):
                 conflicts += 1
                 continue
-            scope_id = make_context_scope(sess["project"], sess["context_id"])
+            scope_id = make_context_scope(sess["project"], eff_ctx)
             budget = store.cfg.budgets.context_chars
         else:
             if sess["chat_type"] != "group" or not sess["chat_id"]:

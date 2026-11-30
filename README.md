@@ -20,8 +20,9 @@ Tell one coding agent *"This repo uses pnpm because CI checks pnpm-lock.yaml."* 
 | **Hermes-aligned behavior** | On-the-spot `memory` tool (no need to say "remember this"), frozen session-start snapshot (prompt-cache friendly), FTS5 full-text + `<3`-char CJK fallback (`session_search`), and optional async background review every 10 user turns. |
 | **Evidence-first & conflict-safe** | Every memory write is verified against the current trusted session branch, protected by `expected_rev` optimistic locking, character budgets, secret filtering, and tombstone anti-resurrection. |
 | **Workspace or global isolation** | Auto-discovers `<workspace>/.btw-memory/` with **zero environment variables**, or uses `~/.btw-memory/` globally. Ideal for per-bot / per-project isolation. |
-| **Multi-user & multi-context safe** | Native Botmux `<sender>` / `<chatId>` attribution + `[contexts.channels]` (`1 logical context × N channels × N people`): private DM preferences and history never leak into group chats; non-human bot messages (`sender type="app"`) are rejected; custom `[privacy]` deny-lists block sensitive categories end-to-end. |
-| **External feeds & revision history** | Unified `btw-memory ingest-source` (channels, meeting minutes, doc comments with clickable `source_url`), full `[active]`/`[superseded]`/`[forgotten]` revision history (`memory(action="history")`), read-only Markdown `export`, and time-window `consolidate`. |
+| **Multi-user & multi-context safe** | Native Botmux `<sender>` / `<chatId>` attribution + dynamic channel-to-context routing (`1 logical context × N channels × N people`): `isolate_group_project_writes = "auto"` automatically activates once `>=2` groups or any context binding exists; private DMs never leak into groups; bots (`sender type="app"`) are rejected; `[privacy] preset = "workplace"` + dynamic deny-lists block sensitive content end-to-end. |
+| **Conversational policy control** | Manage channel bindings, channel muting (`mute_channel`/`unmute_channel`), and dynamic privacy rules directly in chat via `memory_policy` (strict Owner/Admin engine-level auth, alias disambiguation, zero-config TOML edits) or via `btw-memory policy`. |
+| **External feeds & revision history** | Unified `btw-memory ingest-source` (channels, meeting minutes, doc comments with clickable `source_url`), full `[active]`/`[superseded]`/`[forgotten]` revision history (`memory(action="history")`), read-only Markdown `export`, and on-demand or lazy periodic `consolidate`. |
 
 ### Supported Agent CLIs
 
@@ -103,6 +104,8 @@ btw-memory doctor                   # Schema, FTS5, host adapters, policies, rev
 btw-memory context                  # Preview the frozen snapshot injected at session start
 btw-memory search --query "pnpm"    # Full-text search archived conversations & ingested external feeds
 btw-memory history --scope project  # Inspect active / superseded / forgotten revision lineage
+btw-memory policy list              # Inspect dynamic channel bindings, muted channels, deny rules & admins
+btw-memory policy bind --chat-id oc_1 --context proj_alpha --name "Alpha"  # Bind a channel dynamically
 btw-memory export --since-days 7    # Export read-only Markdown digest (memories + history + events)
 btw-memory ingest-source < feed.jsonl # Ingest external evidence (meetings, doc comments, channels)
 btw-memory consolidate --since-hours 24 # Run scheduled/on-demand consolidation over recent activity

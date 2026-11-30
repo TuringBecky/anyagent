@@ -11,16 +11,33 @@ import sys
 from typing import Any
 
 from . import __version__
-from .agy_hook import handle_agy_bind, handle_agy_open, handle_agy_stop, spawn_background_worker
+from .agy_hook import (
+    handle_agy_bind,
+    handle_agy_open,
+    handle_agy_stop,
+    spawn_background_consolidate,
+    spawn_background_worker,
+)
 from .config import load_config
 from .export import export_memory_view
 from .ingest import ingest_external_source, ingest_turn_settled, render_snapshot, replay_pending_events, session_open
 from .installer import SUPPORTED_HOSTS, install_host, setup_workspace, teardown_workspace, uninstall_host
 from .mcp_server import StdioMcpServer
-from .project import ProjectResolutionError, normalize_actor_id, resolve_context_id, resolve_project_root
+from .policy import (
+    add_policy_rule,
+    bind_channel_context,
+    get_admin_actors,
+    get_dynamic_privacy_rules,
+    is_group_project_write_isolated,
+    list_registered_contexts,
+    remove_policy_rule,
+    set_channel_mute,
+    unbind_channel_context,
+)
+from .project import ProjectResolutionError, normalize_actor_id, resolve_project_root
 from .review import consolidate_recent, review_status, run_worker_once
 from .store import MemoryStore, check_fts5_trigram
-from .tools import ToolContext, execute_memory_tool, execute_session_search
+from .tools import ToolContext, execute_memory_tool, execute_policy_tool, execute_session_search
 
 
 def _dump(obj: Any) -> None:
@@ -49,7 +66,22 @@ def _cmd_doctor(store: MemoryStore, args: argparse.Namespace) -> int:
     messages_count = 0
     memories_count = 0
     history_count = 0
+    dyn_bindings_count = 0
+    muted_channels_count = 0
+    dyn_deny_count = 0
+    dyn_admins_count = 0
+    iso_active: bool | None = None
     last_cursors: list[dict[str, Any]] = []
+
+    ws = os.path.realpath(os.path.expanduser(args.workspace)) if args.workspace else ""
+    project_status: dict[str, Any] = {}
+    resolved_project = ""
+    if ws:
+        try:
+            resolved_project = resolve_project_root(ws, store.cfg)
+            project_status = {"workspace": ws, "resolved_project": resolved_project}
+        except ProjectResolutionError as exc:
+            project_status = {"workspace": ws, "error": exc.code, "message": exc.message}
 
     if db_exists:
         store.ensure_initialized()
@@ -60,12 +92,28 @@ def _cmd_doctor(store: MemoryStore, args: argparse.Namespace) -> int:
             memories_count = int(con.execute("SELECT COUNT(*) FROM memories WHERE value IS NOT NULL").fetchone()[0])
             if schema_version >= 2:
                 history_count = int(con.execute("SELECT COUNT(*) FROM memory_history").fetchone()[0])
+            if schema_version >= 3:
+                dyn_bindings_count = int(
+                    con.execute("SELECT COUNT(*) FROM channel_bindings WHERE context_id != ''").fetchone()[0]
+                )
+                muted_channels_count = int(
+                    con.execute("SELECT COUNT(*) FROM channel_bindings WHERE muted != 0").fetchone()[0]
+                )
+                dyn_deny_count = int(
+                    con.execute(
+                        "SELECT COUNT(*) FROM policy_rules WHERE kind IN ('deny_keyword', 'deny_pattern')"
+                    ).fetchone()[0]
+                )
+                dyn_admins_count = int(
+                    con.execute("SELECT COUNT(*) FROM policy_rules WHERE kind = 'admin_actor'").fetchone()[0]
+                )
+                if resolved_project:
+                    iso_active = is_group_project_write_isolated(con, store.cfg, resolved_project)
             rows = con.execute(
                 "SELECT host, native_id, project, chat_type, context_id, cursor, updated_ms FROM sessions ORDER BY updated_ms DESC LIMIT 5"
             ).fetchall()
             last_cursors = [dict(r) for r in rows]
 
-    ws = os.path.realpath(os.path.expanduser(args.workspace)) if args.workspace else ""
     pi_probe: dict[str, Any] = {
         "binary": shutil.which("pi") or str(Path.home() / ".npm-global/bin/pi"),
         "global_ext": (Path.home() / ".pi/agent/extensions/btw-memory/index.ts").is_file(),
@@ -80,13 +128,6 @@ def _cmd_doctor(store: MemoryStore, args: argparse.Namespace) -> int:
 
     pending_spools = len(list(store.cfg.pending_dir.glob("*.json"))) if store.cfg.pending_dir.is_dir() else 0
     rev_stat = review_status(store) if db_exists else {"enabled": store.cfg.review.enabled, "route": store.cfg.review.route}
-
-    project_status: dict[str, Any] = {}
-    if ws:
-        try:
-            project_status = {"workspace": ws, "resolved_project": resolve_project_root(ws, store.cfg)}
-        except ProjectResolutionError as exc:
-            project_status = {"workspace": ws, "error": exc.code, "message": exc.message}
 
     out = {
         "ok": fts_ok and db_exists and schema_version >= 1,
@@ -104,10 +145,18 @@ def _cmd_doctor(store: MemoryStore, args: argparse.Namespace) -> int:
                 "history_entries": history_count,
             },
             "policies": {
-                "mapped_channels": len(store.cfg.contexts.channels),
+                "mapped_channels": len(store.cfg.contexts.channels) + dyn_bindings_count,
+                "mapped_channels_static": len(store.cfg.contexts.channels),
+                "mapped_channels_dynamic": dyn_bindings_count,
+                "muted_channels": muted_channels_count,
                 "isolate_group_project_writes": store.cfg.contexts.isolate_group_project_writes,
+                "isolate_group_project_writes_active": iso_active,
+                "privacy_preset": store.cfg.privacy.preset,
                 "privacy_deny_keywords": len(store.cfg.privacy.deny_keywords),
                 "privacy_deny_patterns": len(store.cfg.privacy.deny_patterns),
+                "dynamic_deny_rules": dyn_deny_count,
+                "dynamic_admins": dyn_admins_count,
+                "auto_consolidate_interval_hours": store.cfg.review.auto_consolidate_interval_hours,
             },
             "pending_spooled_events": pending_spools,
             "hosts": {"pi": pi_probe, "agy": agy_probe},
@@ -266,6 +315,129 @@ def _cmd_consolidate(store: MemoryStore, args: argparse.Namespace) -> int:
     return 0 if res.get("ok") else 1
 
 
+def _cmd_policy(store: MemoryStore, args: argparse.Namespace) -> int:
+    try:
+        project = resolve_project_root(args.workspace, store.cfg)
+    except ProjectResolutionError as exc:
+        _dump({"ok": False, "error": {"code": exc.code, "message": exc.message}})
+        return 2
+
+    store.ensure_initialized()
+    subcmd = args.policy_cmd
+    actor = store.cfg.identity.local_actor_id
+
+    if subcmd == "list":
+        with store.read_conn() as con:
+            b_rows = con.execute(
+                "SELECT chat_id, context_id, muted, updated_by, updated_ms FROM channel_bindings WHERE project = ? ORDER BY chat_id",
+                (project,),
+            ).fetchall()
+            dyn_kw, dyn_pat = get_dynamic_privacy_rules(con, project)
+            admins = sorted(get_admin_actors(con, store.cfg, project))
+            contexts = list_registered_contexts(con, store.cfg, project=project)
+            iso_active = is_group_project_write_isolated(con, store.cfg, project)
+        _dump(
+            {
+                "ok": True,
+                "data": {
+                    "project": project,
+                    "isolate_group_project_writes_mode": store.cfg.contexts.isolate_group_project_writes,
+                    "isolate_group_project_writes_active": iso_active,
+                    "privacy_preset": store.cfg.privacy.preset,
+                    "admins": admins,
+                    "contexts": contexts,
+                    "channel_bindings": [
+                        {
+                            "chat_id": r["chat_id"],
+                            "context_id": r["context_id"],
+                            "muted": bool(r["muted"]),
+                            "updated_by": r["updated_by"],
+                            "updated_ms": int(r["updated_ms"]),
+                        }
+                        for r in b_rows
+                    ],
+                    "static_channels": dict(store.cfg.contexts.channels),
+                    "deny_keywords": sorted(set((*store.cfg.privacy.deny_keywords, *dyn_kw))),
+                    "deny_patterns": sorted(set((*store.cfg.privacy.deny_patterns, *dyn_pat))),
+                    "dynamic_deny_keywords": list(dyn_kw),
+                    "dynamic_deny_patterns": list(dyn_pat),
+                },
+            }
+        )
+        return 0
+
+    try:
+        with store.write_tx() as con:
+            if subcmd == "bind":
+                data = bind_channel_context(
+                    store,
+                    con,
+                    project=project,
+                    chat_id=args.chat_id,
+                    context_id=args.context,
+                    display_name=args.name or "",
+                    aliases=list(args.alias or []),
+                    updated_by=actor,
+                    source_entry="cli:policy",
+                )
+            elif subcmd == "unbind":
+                data = unbind_channel_context(
+                    con,
+                    project=project,
+                    chat_id=args.chat_id,
+                    updated_by=actor,
+                    source_entry="cli:policy",
+                )
+            elif subcmd in ("mute", "unmute"):
+                data = set_channel_mute(
+                    con,
+                    project=project,
+                    chat_id=args.chat_id,
+                    muted=(subcmd == "mute"),
+                    updated_by=actor,
+                    source_entry="cli:policy",
+                    cfg=store.cfg,
+                )
+            elif subcmd == "add-deny":
+                if bool(args.keyword) == bool(args.pattern):
+                    raise ValueError("specify exactly one of --keyword or --pattern")
+                kind = "deny_keyword" if args.keyword else "deny_pattern"
+                val = args.keyword or args.pattern
+                data = add_policy_rule(
+                    con,
+                    project=project,
+                    kind=kind,
+                    value=val,
+                    updated_by=actor,
+                    source_entry="cli:policy",
+                )
+            elif subcmd == "remove-deny":
+                if bool(args.keyword) == bool(args.pattern):
+                    raise ValueError("specify exactly one of --keyword or --pattern")
+                kind = "deny_keyword" if args.keyword else "deny_pattern"
+                val = args.keyword or args.pattern
+                data = remove_policy_rule(con, project=project, kind=kind, value=val)
+            elif subcmd == "add-admin":
+                data = add_policy_rule(
+                    con,
+                    project=project,
+                    kind="admin_actor",
+                    value=args.actor,
+                    updated_by=actor,
+                    source_entry="cli:policy",
+                )
+            elif subcmd == "remove-admin":
+                data = remove_policy_rule(con, project=project, kind="admin_actor", value=args.actor)
+            else:
+                raise ValueError(f"unknown policy subcommand: {subcmd}")
+    except Exception as exc:
+        _dump({"ok": False, "error": {"code": "INVALID_ARGS", "message": str(exc)}})
+        return 2
+
+    _dump({"ok": True, "data": data})
+    return 0
+
+
 def _cmd_review_status(store: MemoryStore, _args: argparse.Namespace) -> int:
     _dump({"ok": True, "data": review_status(store)})
     return 0
@@ -384,8 +556,12 @@ def _cmd_bridge(store: MemoryStore, args: argparse.Namespace) -> int:
             res = session_open(store, payload)
         elif args.action == "ingest":
             res = ingest_turn_settled(store, payload)
-            if not args.no_spawn_worker and res.get("ok") and res.get("data", {}).get("enqueued_review"):
-                spawn_background_worker(store)
+            if not args.no_spawn_worker and res.get("ok"):
+                rdata = res.get("data") or {}
+                if rdata.get("enqueued_review"):
+                    spawn_background_worker(store)
+                if rdata.get("trigger_consolidate") and rdata.get("project"):
+                    spawn_background_consolidate(store, str(rdata["project"]))
         elif args.action == "tool":
             tool_name = str(payload.get("tool") or "")
             tool_args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
@@ -401,11 +577,7 @@ def _cmd_bridge(store: MemoryStore, args: argparse.Namespace) -> int:
                     live_msgs = tuple(ctx_raw.get("live_messages") or ())
                     chat_type = str(ctx_raw.get("chat_type") or "local")
                     chat_id = str(ctx_raw.get("chat_id") or "")
-                    context_id = resolve_context_id(
-                        store.cfg,
-                        chat_id=chat_id,
-                        explicit_context_id=str(ctx_raw.get("context_id") or ""),
-                    )
+                    context_id = str(ctx_raw.get("context_id") or "").strip()
                     actor_id = (
                         ""
                         if chat_type == "group"
@@ -433,6 +605,8 @@ def _cmd_bridge(store: MemoryStore, args: argparse.Namespace) -> int:
                         res = execute_memory_tool(store, ctx, tool_args)
                     elif tool_name == "session_search":
                         res = execute_session_search(store, ctx, tool_args)
+                    elif tool_name == "memory_policy":
+                        res = execute_policy_tool(store, ctx, tool_args)
                     else:
                         res = {"ok": False, "error": {"code": "UNKNOWN_TOOL", "message": f"unknown tool: {tool_name}"}}
         else:
@@ -515,6 +689,58 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cons.add_argument("--since-hours", type=int, default=24, help="Lookback window in hours (default: 24)")
     sp_cons.add_argument("--reviewer", default="auto", choices=["auto", "fake", "explicit_http"])
     sp_cons.set_defaults(func=_cmd_consolidate)
+
+    sp_pol = sub.add_parser("policy", help="Manage dynamic channel bindings, channel muting, privacy deny rules, and admins")
+    pol_sub = sp_pol.add_subparsers(dest="policy_cmd", required=True)
+
+    sp_pol_list = pol_sub.add_parser("list", help="List effective policies, contexts, channel bindings, and deny rules")
+    sp_pol_list.add_argument("--workspace", default=".", help="Workspace path (default: current directory)")
+    sp_pol_list.set_defaults(func=_cmd_policy)
+
+    sp_pol_bind = pol_sub.add_parser("bind", help="Bind a channel/chat_id to a shared logical context")
+    sp_pol_bind.add_argument("--workspace", default=".", help="Workspace path (default: current directory)")
+    sp_pol_bind.add_argument("--chat-id", required=True, help="Channel / group chat_id")
+    sp_pol_bind.add_argument("--context", required=True, help="Logical context ID")
+    sp_pol_bind.add_argument("--name", default="", help="Optional human-friendly display name")
+    sp_pol_bind.add_argument("--alias", action="append", default=[], help="Optional alias (repeatable)")
+    sp_pol_bind.set_defaults(func=_cmd_policy)
+
+    sp_pol_unbind = pol_sub.add_parser("unbind", help="Remove a channel's logical context binding")
+    sp_pol_unbind.add_argument("--workspace", default=".", help="Workspace path (default: current directory)")
+    sp_pol_unbind.add_argument("--chat-id", required=True, help="Channel / group chat_id")
+    sp_pol_unbind.set_defaults(func=_cmd_policy)
+
+    sp_pol_mute = pol_sub.add_parser("mute", help="Pause memory injection, writes, and archiving in a channel")
+    sp_pol_mute.add_argument("--workspace", default=".", help="Workspace path (default: current directory)")
+    sp_pol_mute.add_argument("--chat-id", required=True, help="Channel / group chat_id")
+    sp_pol_mute.set_defaults(func=_cmd_policy)
+
+    sp_pol_unmute = pol_sub.add_parser("unmute", help="Resume memory in a muted channel")
+    sp_pol_unmute.add_argument("--workspace", default=".", help="Workspace path (default: current directory)")
+    sp_pol_unmute.add_argument("--chat-id", required=True, help="Channel / group chat_id")
+    sp_pol_unmute.set_defaults(func=_cmd_policy)
+
+    sp_pol_ad = pol_sub.add_parser("add-deny", help="Add a dynamic privacy deny keyword or regex pattern")
+    sp_pol_ad.add_argument("--workspace", default=".", help="Workspace path (default: current directory)")
+    sp_pol_ad.add_argument("--keyword", default="", help="Case-insensitive keyword to block")
+    sp_pol_ad.add_argument("--pattern", default="", help="Regex pattern to block")
+    sp_pol_ad.set_defaults(func=_cmd_policy)
+
+    sp_pol_rd = pol_sub.add_parser("remove-deny", help="Remove a dynamic privacy deny keyword or regex pattern")
+    sp_pol_rd.add_argument("--workspace", default=".", help="Workspace path (default: current directory)")
+    sp_pol_rd.add_argument("--keyword", default="", help="Keyword to remove")
+    sp_pol_rd.add_argument("--pattern", default="", help="Regex pattern to remove")
+    sp_pol_rd.set_defaults(func=_cmd_policy)
+
+    sp_pol_aa = pol_sub.add_parser("add-admin", help="Grant an actor ID permission to manage remote chat policies")
+    sp_pol_aa.add_argument("--workspace", default=".", help="Workspace path (default: current directory)")
+    sp_pol_aa.add_argument("--actor", required=True, help="Canonical actor ID, e.g. feishu:ou_xxx or owner")
+    sp_pol_aa.set_defaults(func=_cmd_policy)
+
+    sp_pol_ra = pol_sub.add_parser("remove-admin", help="Revoke an actor ID's remote policy admin permission")
+    sp_pol_ra.add_argument("--workspace", default=".", help="Workspace path (default: current directory)")
+    sp_pol_ra.add_argument("--actor", required=True, help="Canonical actor ID")
+    sp_pol_ra.set_defaults(func=_cmd_policy)
 
     sp_rev = sub.add_parser("review", help="Review queue inspection")
     rev_sub = sp_rev.add_subparsers(dest="review_cmd", required=True)

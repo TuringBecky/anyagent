@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from .project import make_chat_scope, make_context_scope, make_project_scope, make_user_scope, resolve_context_id
+from .policy import resolve_effective_channel_state
+from .project import make_chat_scope, make_context_scope, make_project_scope, make_user_scope
 from .store import MemoryStore, now_ms
 
 
@@ -31,7 +32,14 @@ def export_memory_view(
     """Generate a read-only derived Markdown or JSON view of active memories, revision lineage, and optional recent events."""
     store.ensure_initialized()
     cfg = store.cfg
-    eff_ctx = resolve_context_id(cfg, chat_id=chat_id, explicit_context_id=context_id)
+    with store.read_conn() as _rcon:
+        eff_ctx, _muted = resolve_effective_channel_state(
+            _rcon,
+            cfg,
+            project=project,
+            chat_id=chat_id,
+            explicit_context_id=context_id,
+        )
 
     scopes: list[tuple[str, str]] = []
     if chat_type != "group" and actor_id:

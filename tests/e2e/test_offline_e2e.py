@@ -237,7 +237,7 @@ class TestOfflineE2E(unittest.TestCase):
         )
         resps = [json.loads(line) for line in r_mcp.stdout.splitlines() if line.strip()]
         by_id = {r["id"]: r for r in resps}
-        self.assertEqual([t["name"] for t in by_id[3]["result"]["tools"]], ["memory", "session_search"])
+        self.assertEqual([t["name"] for t in by_id[3]["result"]["tools"]], ["memory", "session_search", "memory_policy"])
 
         search_payload = json.loads(by_id[4]["result"]["content"][0]["text"])
         self.assertTrue(search_payload["ok"])

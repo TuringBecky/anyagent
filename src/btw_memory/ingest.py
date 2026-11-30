@@ -9,8 +9,13 @@ import sqlite3
 import time
 from typing import Any
 
-from .config import Config, ensure_home_dirs
-from .evidence import check_content_policy, parse_botmux_message, synthetic_entry_id
+from .config import Config, ensure_home_dirs, resolve_review_api_key
+from .evidence import parse_botmux_message, synthetic_entry_id
+from .policy import (
+    check_effective_content_policy,
+    is_group_project_write_isolated,
+    resolve_effective_channel_state,
+)
 from .project import (
     ProjectResolutionError,
     make_chat_scope,
@@ -18,7 +23,6 @@ from .project import (
     make_project_scope,
     make_user_scope,
     normalize_actor_id,
-    resolve_context_id,
     resolve_project_root,
 )
 from .store import MemoryStore, now_ms
@@ -28,6 +32,7 @@ def build_resident_instructions(
     *,
     memory_tool_name: str = "memory",
     search_tool_name: str = "session_search",
+    policy_tool_name: str = "memory_policy",
     chat_type: str = "local",
     context_id: str = "",
     isolate_group_project_writes: bool = False,
@@ -70,6 +75,8 @@ def build_resident_instructions(
         f"没有值得记的内容就继续当前任务。"
         f"用户提到“上次”、追问依据或历史演进时，用 `{search_tool_name}` 查原话，或用 `{memory_tool_name}(action='history')` 查变更记录；"
         f"若原话未提及原因，明确说明只找到约定未找到原因，不得编造；旧偏好不能覆盖用户本次的明确要求。"
+        f"当管理员明确要求“本群关联到某需求/项目”、“解除关联”、“本群静默/恢复记忆”或“以后不记录某类敏感词”时，"
+        f"先用 `{policy_tool_name}(action='list_contexts')` 核对已有上下文防名称分裂，再调用 `{policy_tool_name}` 执行。"
     )
 
 
@@ -83,16 +90,40 @@ def render_snapshot(
     actor_id: str = "owner",
     memory_tool_name: str = "memory",
     search_tool_name: str = "session_search",
+    policy_tool_name: str = "memory_policy",
     memory_tool_enabled: bool = True,
 ) -> dict[str, Any]:
     """Render bounded, stable, fact-oriented snapshot from authoritative SQLite memories."""
     store.ensure_initialized()
     cfg = store.cfg
-    resolved_ctx = resolve_context_id(cfg, chat_id=chat_id, explicit_context_id=context_id)
     sections: list[str] = []
     counts = {"user": 0, "project": 0, "context": 0, "chat": 0}
 
     with store.read_conn() as con:
+        resolved_ctx, is_muted = resolve_effective_channel_state(
+            con,
+            cfg,
+            project=project,
+            chat_id=chat_id,
+            explicit_context_id=context_id,
+        )
+        if is_muted and chat_type == "group":
+            mute_note = (
+                f"[btw-memory 状态] 当前群已开启记忆静默（不注入历史记忆、不自动归档）。"
+                f"仅当管理员明确要求恢复时，可调用 `{policy_tool_name}(action='unmute_channel')`。"
+            )
+            return {
+                "project": project,
+                "chat_type": chat_type,
+                "context_id": resolved_ctx,
+                "muted": True,
+                "actor_id": "",
+                "counts": counts,
+                "snapshot": mute_note if memory_tool_enabled else "",
+            }
+
+        iso_group = is_group_project_write_isolated(con, cfg, project)
+
         include_user = bool(actor_id) and (chat_type != "group" or cfg.identity.group_inject_user_memory)
         if include_user:
             u_rows = con.execute(
@@ -147,9 +178,10 @@ def render_snapshot(
             build_resident_instructions(
                 memory_tool_name=memory_tool_name,
                 search_tool_name=search_tool_name,
+                policy_tool_name=policy_tool_name,
                 chat_type=chat_type,
                 context_id=resolved_ctx,
-                isolate_group_project_writes=cfg.contexts.isolate_group_project_writes,
+                isolate_group_project_writes=iso_group,
                 include_memory_rule=True,
             )
         )
@@ -161,6 +193,7 @@ def render_snapshot(
         "project": project,
         "chat_type": chat_type,
         "context_id": resolved_ctx,
+        "muted": False,
         "actor_id": actor_id if chat_type != "group" else "",
         "counts": counts,
         "snapshot": text,
@@ -199,11 +232,7 @@ def session_open(store: MemoryStore, payload: dict[str, Any]) -> dict[str, Any]:
 
     chat_type = str(payload.get("chat_type") or "local").strip() or "local"
     chat_id = str(payload.get("chat_id") or "").strip()
-    context_id = resolve_context_id(
-        store.cfg,
-        chat_id=chat_id,
-        explicit_context_id=str(payload.get("context_id") or ""),
-    )
+    explicit_ctx = str(payload.get("context_id") or "").strip()
     sender_open_id = str(payload.get("sender_open_id") or "").strip()
     sender_email = str(payload.get("sender_email") or "").strip()
     raw_actor = str(payload.get("actor_id") or "").strip()
@@ -217,31 +246,42 @@ def session_open(store: MemoryStore, payload: dict[str, Any]) -> dict[str, Any]:
             email=sender_email,
             raw_actor=raw_actor,
         )
-    visibility = "context" if (chat_type == "group" and context_id) else ("group" if chat_type == "group" else "private_actor")
 
     with store.write_tx() as con:
-        sess = store.get_or_create_session(
+        context_id, is_muted = resolve_effective_channel_state(
             con,
-            host=host,
-            native_id=native_id,
+            store.cfg,
             project=project,
-            chat_type=chat_type,
             chat_id=chat_id,
-            context_id=context_id,
-            actor_id=actor_id,
-            visibility=visibility,
+            explicit_context_id=explicit_ctx,
         )
-        sid = sess["id"]
-        purged = bool(sess["purged"])
-        transcript_path = str(payload.get("transcript_path") or "").strip()
-        if transcript_path:
-            cur_obj = _load_cursor(sess["cursor"])
-            if cur_obj.get("transcript_path") != transcript_path:
-                cur_obj["transcript_path"] = transcript_path
-                con.execute(
-                    "UPDATE sessions SET cursor = ?, updated_ms = ? WHERE id = ?",
-                    (json.dumps(cur_obj, ensure_ascii=False), now_ms(), sid),
-                )
+        if is_muted and chat_type == "group":
+            sid = store.make_sid(host, native_id, project)
+            purged = False
+        else:
+            visibility = "context" if (chat_type == "group" and context_id) else ("group" if chat_type == "group" else "private_actor")
+            sess = store.get_or_create_session(
+                con,
+                host=host,
+                native_id=native_id,
+                project=project,
+                chat_type=chat_type,
+                chat_id=chat_id,
+                context_id=context_id,
+                actor_id=actor_id,
+                visibility=visibility,
+            )
+            sid = sess["id"]
+            purged = bool(sess["purged"])
+            transcript_path = str(payload.get("transcript_path") or "").strip()
+            if transcript_path:
+                cur_obj = _load_cursor(sess["cursor"])
+                if cur_obj.get("transcript_path") != transcript_path:
+                    cur_obj["transcript_path"] = transcript_path
+                    con.execute(
+                        "UPDATE sessions SET cursor = ?, updated_ms = ? WHERE id = ?",
+                        (json.dumps(cur_obj, ensure_ascii=False), now_ms(), sid),
+                    )
 
     rendered = render_snapshot(
         store,
@@ -252,6 +292,7 @@ def session_open(store: MemoryStore, payload: dict[str, Any]) -> dict[str, Any]:
         actor_id=actor_id,
         memory_tool_name=str(payload.get("memory_tool_name") or "memory"),
         search_tool_name=str(payload.get("search_tool_name") or "session_search"),
+        policy_tool_name=str(payload.get("policy_tool_name") or "memory_policy"),
         memory_tool_enabled=bool(payload.get("memory_tool_enabled", True)) and not purged,
     )
     rendered["sid"] = sid
@@ -266,6 +307,7 @@ def sync_live_messages(
     con: sqlite3.Connection,
     *,
     sid: str,
+    project: str = "",
     chat_type: str,
     chat_id: str,
     default_actor_id: str,
@@ -277,6 +319,10 @@ def sync_live_messages(
     skipped = 0
     latest_actor = default_actor_id
     ts = now_ms()
+    eff_project = project
+    if not eff_project:
+        srow = con.execute("SELECT project FROM sessions WHERE id = ?", (sid,)).fetchone()
+        eff_project = str(srow["project"]) if srow else ""
 
     for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
@@ -303,7 +349,7 @@ def sync_live_messages(
             explicit_chat_id=chat_id,
         )
         body = parsed.clean_text
-        allowed, _reject = check_content_policy(body, store.cfg)
+        allowed, _reject = check_effective_content_policy(body, store.cfg, con, eff_project)
         if not body or not allowed:
             skipped += 1
             continue
@@ -402,11 +448,7 @@ def ingest_turn_settled(
             project=project,
             chat_type=chat_type,
             chat_id=chat_id,
-            context_id=resolve_context_id(
-                store.cfg,
-                chat_id=chat_id,
-                explicit_context_id=str(payload.get("context_id") or ""),
-            ),
+            context_id=str(payload.get("context_id") or "").strip(),
             actor_id=actor_id,
             turn_key=turn_key,
             outcome=outcome,
@@ -454,6 +496,16 @@ def _ingest_turn_tx(
 ) -> dict[str, Any]:
     ts = now_ms()
     with store.write_tx() as con:
+        resolved_ctx, is_muted = resolve_effective_channel_state(
+            con,
+            store.cfg,
+            project=project,
+            chat_id=chat_id,
+            explicit_context_id=context_id,
+        )
+        if is_muted and chat_type == "group":
+            return {"sid": store.make_sid(host, native_id, project), "ignored": True, "reason": "channel_muted"}
+
         sess = store.get_or_create_session(
             con,
             host=host,
@@ -461,7 +513,7 @@ def _ingest_turn_tx(
             project=project,
             chat_type=chat_type,
             chat_id=chat_id,
-            context_id=context_id,
+            context_id=resolved_ctx,
             actor_id=actor_id,
         )
         sid = sess["id"]
@@ -470,11 +522,16 @@ def _ingest_turn_tx(
 
         effective_chat_type = sess["chat_type"]
         effective_chat_id = sess["chat_id"] or chat_id
-        effective_context_id = resolve_context_id(
+        effective_context_id, ch_muted = resolve_effective_channel_state(
+            con,
             store.cfg,
+            project=project,
             chat_id=effective_chat_id,
-            explicit_context_id=sess["context_id"] or context_id,
+            explicit_context_id=context_id or ("" if effective_chat_id else sess["context_id"]),
         )
+        if ch_muted and effective_chat_type == "group":
+            return {"sid": sid, "ignored": True, "reason": "channel_muted"}
+
         if chat_type == "group" and effective_chat_type != "group":
             vis = "context" if effective_context_id else "group"
             con.execute(
@@ -493,6 +550,7 @@ def _ingest_turn_tx(
             store,
             con,
             sid=sid,
+            project=project,
             chat_type=effective_chat_type,
             chat_id=effective_chat_id,
             default_actor_id=sess["actor_id"] or actor_id,
@@ -559,6 +617,30 @@ def _ingest_turn_tx(
                     )
                     enqueued_review = r.rowcount > 0
 
+        trigger_consolidate = False
+        interval_h = store.cfg.review.auto_consolidate_interval_hours
+        if (
+            interval_h > 0
+            and store.cfg.review.enabled
+            and store.cfg.review.route == "explicit_http"
+            and resolve_review_api_key(store.cfg.review.explicit_http)
+        ):
+            mrow = con.execute(
+                "SELECT value FROM maintenance_state WHERE project = ? AND key = 'last_auto_consolidate_ms'",
+                (project,),
+            ).fetchone()
+            last_ms = int(mrow["value"]) if mrow and str(mrow["value"]).isdigit() else 0
+            if ts - last_ms >= interval_h * 3600 * 1000:
+                con.execute(
+                    """
+                    INSERT INTO maintenance_state(project, key, value, updated_ms)
+                    VALUES (?, 'last_auto_consolidate_ms', ?, ?)
+                    ON CONFLICT(project, key) DO UPDATE SET value = excluded.value, updated_ms = excluded.updated_ms
+                    """,
+                    (project, str(ts), ts),
+                )
+                trigger_consolidate = True
+
         return {
             "sid": sid,
             "project": project,
@@ -567,6 +649,7 @@ def _ingest_turn_tx(
             "ordinal": ordinal,
             "deduped_turn": deduped_turn,
             "enqueued_review": enqueued_review,
+            "trigger_consolidate": trigger_consolidate,
         }
 
 
@@ -644,28 +727,7 @@ def ingest_external_source(store: MemoryStore, payload: dict[str, Any], *, works
 
     host = source if source.startswith("ext:") else f"ext:{source}"
     chat_id = str(payload.get("chat_id") or "").strip()
-    context_id = resolve_context_id(
-        store.cfg,
-        chat_id=chat_id,
-        explicit_context_id=str(payload.get("context_id") or ""),
-    )
-
-    vis_req = str(payload.get("visibility") or "").strip()
-    if vis_req in ("context", "group", "shared", "private_actor"):
-        visibility = vis_req
-    elif context_id:
-        visibility = "context"
-    elif chat_id:
-        visibility = "group"
-    else:
-        visibility = "private_actor"
-
-    chat_type = "group" if visibility in ("context", "group") else "local"
-    actor_id = (
-        str(payload.get("actor_id") or store.cfg.identity.local_actor_id).strip()
-        if visibility == "private_actor"
-        else ""
-    )
+    explicit_ctx = str(payload.get("context_id") or "").strip()
 
     normalized_items: list[dict[str, Any]] = []
     default_url = str(payload.get("source_url") or "").strip()
@@ -680,6 +742,33 @@ def ingest_external_source(store: MemoryStore, payload: dict[str, Any], *, works
         normalized_items.append(m)
 
     with store.write_tx() as con:
+        context_id, is_muted = resolve_effective_channel_state(
+            con,
+            store.cfg,
+            project=project,
+            chat_id=chat_id,
+            explicit_context_id=explicit_ctx,
+        )
+        if is_muted and chat_id:
+            return {"ok": True, "data": {"ignored": True, "reason": "channel_muted", "inserted": 0, "skipped": len(normalized_items)}}
+
+        vis_req = str(payload.get("visibility") or "").strip()
+        if vis_req in ("context", "group", "shared", "private_actor"):
+            visibility = vis_req
+        elif context_id:
+            visibility = "context"
+        elif chat_id:
+            visibility = "group"
+        else:
+            visibility = "private_actor"
+
+        chat_type = "group" if visibility in ("context", "group") else "local"
+        actor_id = (
+            str(payload.get("actor_id") or store.cfg.identity.local_actor_id).strip()
+            if visibility == "private_actor"
+            else ""
+        )
+
         sess = store.get_or_create_session(
             con,
             host=host,
@@ -699,6 +788,7 @@ def ingest_external_source(store: MemoryStore, payload: dict[str, Any], *, works
             store,
             con,
             sid=sid,
+            project=project,
             chat_type=chat_type,
             chat_id=chat_id,
             default_actor_id=actor_id,

@@ -6,14 +6,27 @@ from dataclasses import dataclass
 import sqlite3
 from typing import Any
 
-from .evidence import check_content_policy, validate_memory_key, verify_evidence_in_session
+from .evidence import validate_memory_key, verify_evidence_in_session
 from .ingest import sync_live_messages
+from .policy import (
+    add_policy_rule,
+    authorize_admin_actor,
+    bind_channel_context,
+    check_effective_content_policy,
+    get_dynamic_privacy_rules,
+    is_group_project_write_isolated,
+    list_registered_contexts,
+    remove_policy_rule,
+    resolve_effective_channel_state,
+    set_channel_mute,
+    unbind_channel_context,
+    verify_live_human_evidence,
+)
 from .project import (
     make_chat_scope,
     make_context_scope,
     make_project_scope,
     make_user_scope,
-    resolve_context_id,
 )
 from .store import MemoryStore, now_ms
 
@@ -38,14 +51,22 @@ def _err(code: str, message: str, **extra: Any) -> dict[str, Any]:
     return {"ok": False, "error": err}
 
 
-def _effective_context_id(store: MemoryStore, ctx: ToolContext) -> str:
-    return resolve_context_id(store.cfg, chat_id=ctx.chat_id, explicit_context_id=ctx.context_id)
+def _effective_channel_state(store: MemoryStore, con: sqlite3.Connection | None, ctx: ToolContext) -> tuple[str, bool]:
+    return resolve_effective_channel_state(
+        con,
+        store.cfg,
+        project=ctx.project,
+        chat_id=ctx.chat_id,
+        explicit_context_id=ctx.context_id,
+    )
 
 
 def _scope_id_and_budget(
     store: MemoryStore,
     ctx: ToolContext,
     scope: str,
+    *,
+    con: sqlite3.Connection | None = None,
     actor_override: str = "",
 ) -> tuple[str | None, int, str | None]:
     cfg = store.cfg
@@ -57,9 +78,9 @@ def _scope_id_and_budget(
     if scope == "project":
         return make_project_scope(ctx.project), cfg.budgets.project_chars, None
     if scope == "context":
-        cid = _effective_context_id(store, ctx)
+        cid, _muted = _effective_channel_state(store, con, ctx)
         if not cid:
-            return None, 0, "context scope requires a mapped channel ([contexts.channels]) or explicit context_id"
+            return None, 0, "context scope requires a channel binding (say 'bind this chat to <context>' or configure [contexts.channels])"
         return make_context_scope(ctx.project, cid), cfg.budgets.context_chars, None
     if scope == "chat":
         if ctx.chat_type != "group" or not ctx.chat_id:
@@ -98,6 +119,9 @@ def _sync_actor_if_needed(store: MemoryStore, ctx: ToolContext) -> str:
     effective_actor = ctx.actor_id
     if ctx.live_messages and ctx.chat_type == "group":
         with store.write_tx() as con:
+            eff_ctx, is_muted = _effective_channel_state(store, con, ctx)
+            if is_muted:
+                return effective_actor
             sess = store.get_or_create_session(
                 con,
                 host=ctx.host,
@@ -105,13 +129,14 @@ def _sync_actor_if_needed(store: MemoryStore, ctx: ToolContext) -> str:
                 project=ctx.project,
                 chat_type=ctx.chat_type,
                 chat_id=ctx.chat_id,
-                context_id=_effective_context_id(store, ctx),
+                context_id=eff_ctx,
                 actor_id=ctx.actor_id,
             )
             _, _, latest_actor = sync_live_messages(
                 store,
                 con,
                 sid=sess["id"],
+                project=ctx.project,
                 chat_type=sess["chat_type"],
                 chat_id=sess["chat_id"],
                 default_actor_id=effective_actor,
@@ -138,11 +163,10 @@ def execute_memory_tool(store: MemoryStore, ctx: ToolContext, args: dict[str, An
 
     if action == "list":
         effective_actor = _sync_actor_if_needed(store, ctx)
-        scope_id, budget, err_msg = _scope_id_and_budget(store, ctx, scope, actor_override=effective_actor)
-        if err_msg or scope_id is None:
-            return _err("INVALID_SCOPE", err_msg or "invalid scope")
-
         with store.read_conn() as con:
+            scope_id, budget, err_msg = _scope_id_and_budget(store, ctx, scope, con=con, actor_override=effective_actor)
+            if err_msg or scope_id is None:
+                return _err("INVALID_SCOPE", err_msg or "invalid scope")
             rows = con.execute(
                 """
                 SELECT m.key, m.value, m.rev, m.updated_ms, m.source_host, m.source_session, m.source_entry, m.source_url
@@ -175,13 +199,13 @@ def execute_memory_tool(store: MemoryStore, ctx: ToolContext, args: dict[str, An
 
     if action == "history":
         effective_actor = _sync_actor_if_needed(store, ctx)
-        scope_id, _, err_msg = _scope_id_and_budget(store, ctx, scope, actor_override=effective_actor)
-        if err_msg or scope_id is None:
-            return _err("INVALID_SCOPE", err_msg or "invalid scope")
         key_filter = str(args.get("key") or "").strip()
         limit = int(args.get("limit") if args.get("limit") is not None else 20)
         limit = max(1, min(50, limit))
         with store.read_conn() as con:
+            scope_id, _, err_msg = _scope_id_and_budget(store, ctx, scope, con=con, actor_override=effective_actor)
+            if err_msg or scope_id is None:
+                return _err("INVALID_SCOPE", err_msg or "invalid scope")
             if key_filter:
                 rows = con.execute(
                     """
@@ -226,13 +250,16 @@ def execute_memory_tool(store: MemoryStore, ctx: ToolContext, args: dict[str, An
         ]
         return {"ok": True, "data": {"scope": scope, "history": history}}
 
-    # Group write isolation guard for multi-project bots
-    if store.cfg.contexts.isolate_group_project_writes and ctx.chat_type == "group" and scope == "project":
-        hint = "scope='context'" if _effective_context_id(store, ctx) else "scope='chat'"
-        return _err(
-            "SCOPE_RESTRICTED",
-            f"group sessions are restricted from writing workspace-wide scope='project'; use {hint} or scope='user' instead",
-        )
+    with store.read_conn() as rcon:
+        eff_ctx_chk, is_muted_chk = _effective_channel_state(store, rcon, ctx)
+        if is_muted_chk and ctx.chat_type == "group":
+            return _err("CHANNEL_MUTED", "memory writes are paused in this muted channel; ask an admin to unmute first")
+        if is_group_project_write_isolated(rcon, store.cfg, ctx.project) and ctx.chat_type == "group" and scope == "project":
+            hint = "scope='context'" if eff_ctx_chk else "scope='chat'"
+            return _err(
+                "SCOPE_RESTRICTED",
+                f"group sessions are restricted from writing workspace-wide scope='project'; use {hint} or scope='user' instead",
+            )
 
     key = str(args.get("key") or "").strip()
     if not validate_memory_key(key):
@@ -253,18 +280,26 @@ def execute_memory_tool(store: MemoryStore, ctx: ToolContext, args: dict[str, An
         return _err("INVALID_VALUE", "value must be a non-empty string")
     if len(value) > 500:
         return _err("INVALID_VALUE", "single memory value must be <= 500 characters")
-    allowed, reject_code = check_content_policy(value, store.cfg)
-    if not allowed:
-        msg = "refusing to store credentials or secrets in memory" if reject_code == "SECRET_REJECTED" else "refusing to store content matching privacy deny policy"
-        return _err(reject_code, msg)
 
     evidence = args.get("evidence")
     if not isinstance(evidence, dict) or (not evidence.get("quote") and not evidence.get("entry")):
         return _err("NO_EVIDENCE", "evidence with quote or entry from current session is required")
 
     ts = now_ms()
-    eff_ctx = _effective_context_id(store, ctx)
     with store.write_tx() as con:
+        allowed, reject_code = check_effective_content_policy(value, store.cfg, con, ctx.project)
+        if not allowed:
+            msg = (
+                "refusing to store credentials or secrets in memory"
+                if reject_code == "SECRET_REJECTED"
+                else "refusing to store content matching privacy deny policy"
+            )
+            return _err(reject_code, msg)
+
+        eff_ctx, is_muted = _effective_channel_state(store, con, ctx)
+        if is_muted and ctx.chat_type == "group":
+            return _err("CHANNEL_MUTED", "memory writes are paused in this muted channel")
+
         sess = store.get_or_create_session(
             con,
             host=ctx.host,
@@ -285,6 +320,7 @@ def execute_memory_tool(store: MemoryStore, ctx: ToolContext, args: dict[str, An
                 store,
                 con,
                 sid=sid,
+                project=ctx.project,
                 chat_type=sess["chat_type"],
                 chat_id=sess["chat_id"],
                 default_actor_id=latest_actor,
@@ -308,7 +344,7 @@ def execute_memory_tool(store: MemoryStore, ctx: ToolContext, args: dict[str, An
             )
 
         ev_actor = ev_row["sender_id"] if scope == "user" else latest_actor
-        scope_id, budget, err_msg = _scope_id_and_budget(store, ctx, scope, actor_override=ev_actor)
+        scope_id, budget, err_msg = _scope_id_and_budget(store, ctx, scope, con=con, actor_override=ev_actor)
         if err_msg or scope_id is None:
             return _err("INVALID_SCOPE", err_msg or "invalid scope")
 
@@ -419,7 +455,7 @@ def _execute_forget(store: MemoryStore, ctx: ToolContext, *, scope: str, key: st
     effective_actor = _sync_actor_if_needed(store, ctx)
     ts = now_ms()
     with store.write_tx() as con:
-        scope_id, _, err_msg = _scope_id_and_budget(store, ctx, scope, actor_override=effective_actor)
+        scope_id, _, err_msg = _scope_id_and_budget(store, ctx, scope, con=con, actor_override=effective_actor)
         if err_msg or scope_id is None:
             return _err("INVALID_SCOPE", err_msg or "invalid scope")
 
@@ -462,9 +498,15 @@ def _execute_forget(store: MemoryStore, ctx: ToolContext, *, scope: str, key: st
     return {"ok": True, "data": {"status": "forgotten", "key": key, "rev": new_rev}}
 
 
-def _visibility_filter_sql(store: MemoryStore, ctx: ToolContext, *, context_filter: str = "") -> tuple[str, list[Any]]:
+def _visibility_filter_sql(
+    store: MemoryStore,
+    con: sqlite3.Connection,
+    ctx: ToolContext,
+    *,
+    context_filter: str = "",
+) -> tuple[str, list[Any]]:
     """Enforce project + logical context isolation and prevent private DM leakage into group chats."""
-    eff_ctx = _effective_context_id(store, ctx)
+    eff_ctx, _muted = _effective_channel_state(store, con, ctx)
     if ctx.chat_type == "group":
         if eff_ctx:
             return (
@@ -480,7 +522,6 @@ def _visibility_filter_sql(store: MemoryStore, ctx: ToolContext, *, context_filt
             [ctx.project, ctx.chat_id],
         )
 
-    # Local / P2P actor may search shared, context, group, and their own private_actor sessions within this project
     sql = (
         "s.project = ? AND s.purged = 0 AND ("
         "s.visibility IN ('shared', 'group', 'context') "
@@ -514,8 +555,8 @@ def execute_session_search(store: MemoryStore, ctx: ToolContext, args: dict[str,
         window = int(args.get("window") if args.get("window") is not None else 2)
         window = max(0, min(cfg.search.max_window, window))
 
-        vis_sql, vis_params = _visibility_filter_sql(store, ctx, context_filter=context_filter)
         with store.read_conn() as con:
+            vis_sql, vis_params = _visibility_filter_sql(store, con, ctx, context_filter=context_filter)
             sess = con.execute(
                 f"SELECT s.id, s.host, s.native_id, s.context_id FROM sessions s WHERE {vis_sql} AND s.host = ? AND s.native_id = ?",
                 [*vis_params, target_host, target_session],
@@ -549,10 +590,10 @@ def execute_session_search(store: MemoryStore, ctx: ToolContext, args: dict[str,
     limit = int(args.get("limit") if args.get("limit") is not None else cfg.search.limit)
     limit = max(1, min(cfg.search.limit, limit))
 
-    vis_sql, vis_params = _visibility_filter_sql(store, ctx, context_filter=context_filter)
     compact_q = "".join(query.split())
 
     with store.read_conn() as con:
+        vis_sql, vis_params = _visibility_filter_sql(store, con, ctx, context_filter=context_filter)
         if len(compact_q) < 3:
             rows = con.execute(
                 f"""
@@ -599,6 +640,204 @@ def execute_session_search(store: MemoryStore, ctx: ToolContext, args: dict[str,
                 hits.append(item)
 
     return {"ok": True, "data": {"hits": hits}}
+
+
+def execute_policy_tool(store: MemoryStore, ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    """Conversational policy tool (`memory_policy`) with strict Owner/Admin auth and evidence verification."""
+    store.ensure_initialized()
+    if ctx.private:
+        return _err("PRIVATE_SESSION", "policy operations are disabled in private/non-persisted sessions")
+    if not ctx.host or not ctx.native_id or not ctx.project:
+        return _err("UNBOUND_CONTEXT", "memory_policy requires verified host, session, and project binding")
+
+    action = str(args.get("action") or "").strip().lower()
+    allowed_actions = (
+        "list_contexts",
+        "bind_context",
+        "unbind_context",
+        "mute_channel",
+        "unmute_channel",
+        "add_deny",
+        "remove_deny",
+        "list_policies",
+    )
+    if action not in allowed_actions:
+        return _err("INVALID_ACTION", f"unsupported policy action: {action!r} (allowed: {', '.join(allowed_actions)})")
+
+    if action == "list_contexts":
+        query = str(args.get("query") or "").strip()
+        with store.read_conn() as con:
+            contexts = list_registered_contexts(con, store.cfg, project=ctx.project, query=query)
+        return {"ok": True, "data": {"contexts": contexts}}
+
+    # Every mutating policy action & list_policies requires authentic Owner/Admin verification
+    evidence = args.get("evidence")
+    with store.write_tx() as con:
+        actor_id = ctx.actor_id
+        sender_type = "user"
+        source_entry = ""
+        session_sid = ""
+
+        if ctx.chat_type == "local":
+            actor_id = ctx.actor_id or store.cfg.identity.local_actor_id
+            sender_type = "user"
+            source_entry = str((evidence or {}).get("entry") or "local_cli") if isinstance(evidence, dict) else "local_cli"
+            if ctx.host and ctx.native_id:
+                srow = con.execute(
+                    "SELECT id FROM sessions WHERE id = ?",
+                    (store.make_sid(ctx.host, ctx.native_id, ctx.project),),
+                ).fetchone()
+                session_sid = str(srow["id"]) if srow else ""
+        else:
+            # In remote IM chats (group / P2P), require verified live human evidence to authenticate speaker
+            if action == "list_policies" and not evidence and ctx.live_messages:
+                # Use latest live user message to authenticate caller for read-only list_policies
+                latest = next((m for m in reversed(ctx.live_messages) if isinstance(m, dict) and m.get("role") == "user"), None)
+                live_ev = {"entry": latest.get("entry", ""), "quote": ""} if latest else None
+            else:
+                live_ev = evidence if isinstance(evidence, dict) else None
+
+            verified = verify_live_human_evidence(
+                store.cfg,
+                ctx.live_messages,
+                chat_type=ctx.chat_type,
+                chat_id=ctx.chat_id,
+                default_actor_id=ctx.actor_id,
+                evidence=live_ev,
+            )
+            if verified is None:
+                # Fallback: check already-persisted session messages if not muted
+                sid_cand = store.make_sid(ctx.host, ctx.native_id, ctx.project)
+                ev_row = verify_evidence_in_session(con, sid=sid_cand, scope="user", evidence=live_ev)
+                if ev_row is None:
+                    return _err(
+                        "NO_EVIDENCE",
+                        "policy change requires verified human quote/entry from the current conversation",
+                    )
+                source_entry = str(ev_row["entry"])
+                actor_id = str(ev_row["sender_id"])
+                sender_type = str(ev_row["sender_type"])
+                session_sid = sid_cand
+            else:
+                source_entry, actor_id, sender_type = verified
+                session_sid = store.make_sid(ctx.host, ctx.native_id, ctx.project)
+
+        ok_auth, err_code, err_msg = authorize_admin_actor(
+            con,
+            store.cfg,
+            project=ctx.project,
+            chat_type=ctx.chat_type,
+            actor_id=actor_id,
+            sender_type=sender_type,
+        )
+        if not ok_auth:
+            store.log_metric("policy_denied", host=ctx.host, action=action, reason=err_code)
+            return _err(err_code, err_msg)
+
+        # Resolve target chat_id: group sessions may ONLY modify their own authentic chat_id
+        if ctx.chat_type == "group":
+            target_chat_id = ctx.chat_id
+        else:
+            target_chat_id = str(args.get("chat_id") or ctx.chat_id or "").strip()
+
+        if action == "list_policies":
+            eff_ctx, is_muted = _effective_channel_state(store, con, ctx)
+            dyn_kw, dyn_pat = get_dynamic_privacy_rules(con, ctx.project)
+            return {
+                "ok": True,
+                "data": {
+                    "chat_id": target_chat_id,
+                    "context_id": eff_ctx,
+                    "muted": is_muted,
+                    "isolate_group_project_writes_mode": store.cfg.contexts.isolate_group_project_writes,
+                    "isolate_group_project_writes_active": is_group_project_write_isolated(con, store.cfg, ctx.project),
+                    "privacy_preset": store.cfg.privacy.preset,
+                    "deny_keywords": sorted(set((*store.cfg.privacy.deny_keywords, *dyn_kw))),
+                    "deny_patterns": sorted(set((*store.cfg.privacy.deny_patterns, *dyn_pat))),
+                    "contexts": list_registered_contexts(con, store.cfg, project=ctx.project),
+                },
+            }
+
+        if action == "bind_context":
+            if ctx.chat_type == "group" and not target_chat_id:
+                return _err("NO_CHAT_ID", "cannot bind context without an authentic group chat_id")
+            raw_cid = str(args.get("context_id") or "").strip()
+            if not raw_cid:
+                return _err("INVALID_ARGS", "context_id is required for bind_context")
+            display_name = str(args.get("display_name") or "").strip()
+            aliases = args.get("aliases") if isinstance(args.get("aliases"), list) else []
+            try:
+                res_data = bind_channel_context(
+                    store,
+                    con,
+                    project=ctx.project,
+                    chat_id=target_chat_id,
+                    context_id=raw_cid,
+                    display_name=display_name,
+                    aliases=[str(a) for a in aliases if str(a).strip()],
+                    updated_by=actor_id,
+                    source_entry=source_entry,
+                    session_sid=session_sid,
+                )
+            except ValueError as exc:
+                return _err("INVALID_ARGS", str(exc))
+            store.log_metric("policy_bind_context", host=ctx.host, context_id=res_data["context_id"])
+            return {"ok": True, "data": res_data}
+
+        if action == "unbind_context":
+            if not target_chat_id:
+                return _err("NO_CHAT_ID", "chat_id is required for unbind_context")
+            res_data = unbind_channel_context(
+                con,
+                project=ctx.project,
+                chat_id=target_chat_id,
+                updated_by=actor_id,
+                source_entry=source_entry,
+            )
+            store.log_metric("policy_unbind_context", host=ctx.host)
+            return {"ok": True, "data": res_data}
+
+        if action in ("mute_channel", "unmute_channel"):
+            if not target_chat_id:
+                return _err("NO_CHAT_ID", "chat_id is required to mute or unmute a channel")
+            want_mute = action == "mute_channel"
+            res_data = set_channel_mute(
+                con,
+                project=ctx.project,
+                chat_id=target_chat_id,
+                muted=want_mute,
+                updated_by=actor_id,
+                source_entry=source_entry,
+                cfg=store.cfg,
+            )
+            store.log_metric("policy_mute_channel", host=ctx.host, muted=want_mute)
+            return {"ok": True, "data": res_data}
+
+        if action in ("add_deny", "remove_deny"):
+            kind = str(args.get("kind") or "deny_keyword").strip().lower()
+            if kind not in ("deny_keyword", "deny_pattern"):
+                return _err("INVALID_ARGS", "kind must be 'deny_keyword' or 'deny_pattern'")
+            val = str(args.get("value") or "").strip()
+            if not val:
+                return _err("INVALID_ARGS", "value is required")
+            try:
+                if action == "add_deny":
+                    res_data = add_policy_rule(
+                        con,
+                        project=ctx.project,
+                        kind=kind,
+                        value=val,
+                        updated_by=actor_id,
+                        source_entry=source_entry,
+                    )
+                else:
+                    res_data = remove_policy_rule(con, project=ctx.project, kind=kind, value=val)
+            except Exception as exc:
+                return _err("INVALID_ARGS", str(exc))
+            store.log_metric(f"policy_{action}", host=ctx.host, kind=kind)
+            return {"ok": True, "data": res_data}
+
+    return _err("INVALID_ACTION", f"unhandled policy action: {action}")
 
 
 def _format_hit(

@@ -7,6 +7,8 @@ interval_user_turns = 10
 route = "explicit_http"
 max_input_tokens = 12000
 max_output_tokens = 800
+# Optional: lazy daily consolidation triggered asynchronously on turn settlement (0 = disabled)
+auto_consolidate_interval_hours = 24
 
 [review.explicit_http]
 api_format = "openai-responses"
@@ -28,16 +30,18 @@ excluded_projects = []
 registered_workspaces = []
 
 [privacy]
-# Block domain-sensitive categories from both memory writes and FTS5 archiving
-deny_keywords = ["salary", "compensation", "performance review", "薪酬", "绩效", "晋升", "报销"]
+# Built-in preset ("none" | "workplace") + optional custom deny rules
+# You can also add/remove deny rules conversationally via memory_policy without editing this file.
+preset = "workplace"
+deny_keywords = []
 deny_patterns = []
 
 [contexts]
-# Prevent group chats on a multi-project bot from mutating workspace-wide `project` scope
-isolate_group_project_writes = true
+# "auto" (default): automatically isolates group `project` writes once >=2 groups or any context binding exists
+isolate_group_project_writes = "auto"
 
 [contexts.channels]
-# Map multiple channels belonging to the same initiative/project into one shared context:
+# Optional static mappings; in v0.3+ you can also bind/unbind channels dynamically in chat via memory_policy
 "oc_example_channel_1" = "proj_alpha"
 "oc_example_channel_2" = "proj_alpha"
 "oc_example_channel_3" = "proj_beta"

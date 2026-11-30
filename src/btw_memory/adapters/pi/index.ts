@@ -326,6 +326,7 @@ export default function registerAgentMemoryExtension(pi: ExtensionAPI) {
         private: false,
         memory_tool_name: "memory",
         search_tool_name: "session_search",
+        policy_tool_name: "memory_policy",
         memory_tool_enabled: true,
       });
       if (res?.ok && typeof res?.data?.snapshot === "string") {
@@ -364,7 +365,12 @@ export default function registerAgentMemoryExtension(pi: ExtensionAPI) {
       // Freeze snapshot lazily on first prompt so Botmux group vs P2P chat type is accurately detected
       loadFrozenSnapshotOnce(st, ctx, promptText, current);
       if (!st.snapshot) return undefined;
-      if (current.includes("[btw-memory 规则]") || current.includes("[agent-memory 规则]")) return undefined;
+      if (
+        current.includes("[btw-memory 规则]") ||
+        current.includes("[btw-memory 状态]") ||
+        current.includes("[agent-memory 规则]")
+      )
+        return undefined;
       return {
         systemPrompt: current ? `${current}\n\n${st.snapshot}` : st.snapshot,
       };
@@ -523,6 +529,87 @@ export default function registerAgentMemoryExtension(pi: ExtensionAPI) {
           sender_open_id: st.chatType === "group" ? "" : (branchInfo.detectedSenderOpenId || st.senderOpenId),
           sender_email: st.chatType === "group" ? "" : (branchInfo.detectedSenderEmail || st.senderEmail),
           private: false,
+        },
+      });
+
+      return {
+        isError: !res?.ok,
+        content: [{ type: "text", text: JSON.stringify(res) }],
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "memory_policy",
+    label: "Memory Policy",
+    description:
+      "Manage channel-to-context bindings, channel memory muting, and dynamic privacy deny rules conversationally. " +
+      "Always call action='list_contexts' before bind_context to reuse existing context IDs. " +
+      "Mutating actions in remote chats require verified owner/admin human evidence.",
+    parameters: Type.Object({
+      action: StringEnum(
+        [
+          "list_contexts",
+          "bind_context",
+          "unbind_context",
+          "mute_channel",
+          "unmute_channel",
+          "add_deny",
+          "remove_deny",
+          "list_policies",
+        ] as const,
+        { description: "Policy action to perform." },
+      ),
+      query: Type.Optional(Type.String({ description: "Optional search filter for list_contexts." })),
+      context_id: Type.Optional(Type.String({ description: "Logical context ID for bind_context (lowercase a-z0-9._-)." })),
+      display_name: Type.Optional(Type.String({ description: "Human-friendly display name for the logical context." })),
+      aliases: Type.Optional(Type.Array(Type.String(), { description: "Optional aliases for disambiguation across channels." })),
+      chat_id: Type.Optional(Type.String({ description: "Optional target channel ID (local/P2P admin only)." })),
+      kind: Type.Optional(StringEnum(["deny_keyword", "deny_pattern"] as const, { description: "Rule kind for add_deny/remove_deny." })),
+      value: Type.Optional(Type.String({ description: "Keyword or regex pattern for add_deny/remove_deny." })),
+      evidence: Type.Optional(
+        Type.Object({
+          quote: Type.Optional(Type.String({ description: "Exact substring from the admin user message requesting this change." })),
+          entry: Type.Optional(Type.String({ description: "Optional entry ID." })),
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const st = activeState || ensureBound(ctx, "startup");
+      if (st.isPrivate) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                error: { code: "PRIVATE_SESSION", message: "memory_policy is disabled in non-persisted/private sessions" },
+              }),
+            },
+          ],
+        };
+      }
+
+      const branchInfo = extractBranchMessages(ctx);
+      if (branchInfo.detectedChatType === "group") st.chatType = "group";
+      else if (branchInfo.detectedChatType === "p2p" && st.chatType === "local") st.chatType = "p2p";
+      if (branchInfo.detectedChatId && !st.chatId) st.chatId = branchInfo.detectedChatId;
+
+      const res = await callMemctlAsync(["bridge", "tool"], {
+        tool: "memory_policy",
+        args: params,
+        context: {
+          host: "pi",
+          session: st.sessionId,
+          workspace: resolveWorkspace(ctx),
+          chat_type: st.chatType,
+          chat_id: st.chatId,
+          sender_open_id: st.chatType === "group" ? "" : (branchInfo.detectedSenderOpenId || st.senderOpenId),
+          sender_email: st.chatType === "group" ? "" : (branchInfo.detectedSenderEmail || st.senderEmail),
+          private: false,
+          turn_key: branchInfo.latestUserTurnKey,
+          live_messages: branchInfo.messages.slice(-20),
         },
       });
 

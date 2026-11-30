@@ -90,7 +90,7 @@ class TestV2Features(unittest.TestCase):
         backups = list(mig_home.glob("state.db.bak.v1.*"))
         self.assertEqual(len(backups), 1)
         with store_mig.read_conn() as c2:
-            self.assertEqual(int(c2.execute("PRAGMA user_version").fetchone()[0]), 2)
+            self.assertGreaterEqual(int(c2.execute("PRAGMA user_version").fetchone()[0]), 2)
             hist = c2.execute("SELECT key, rev, value, status FROM memory_history").fetchall()
             self.assertEqual(len(hist), 1)
             self.assertEqual(hist[0]["key"], "package.manager")

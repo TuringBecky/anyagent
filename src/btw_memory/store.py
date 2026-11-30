@@ -16,11 +16,12 @@ from typing import Any, Iterator
 from .config import Config, DEFAULT_CONFIG_TOML, ensure_home_dirs
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, "001_init.sql"),
     (2, "002_v2_contexts_history_sources.sql"),
+    (3, "003_v3_dynamic_policies.sql"),
 )
 
 

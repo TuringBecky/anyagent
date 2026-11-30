@@ -11,7 +11,7 @@ from .agy_hook import consume_binding, read_agy_live_tail
 from .ingest import _load_cursor
 from .project import ProjectResolutionError, resolve_project_root
 from .store import MemoryStore
-from .tools import ToolContext, execute_memory_tool, execute_session_search
+from .tools import ToolContext, execute_memory_tool, execute_policy_tool, execute_session_search
 
 
 TOOLS_SPEC = [
@@ -76,6 +76,55 @@ TOOLS_SPEC = [
                     "description": "Internal adapter-injected session binding handle. Do not fabricate.",
                 },
             },
+        },
+    },
+    {
+        "name": "memory_policy",
+        "description": (
+            "Manage channel-to-context bindings, channel memory muting, and dynamic privacy deny rules conversationally. "
+            "Before bind_context, call action='list_contexts' to reuse existing context IDs and prevent name fragmentation. "
+            "Mutating actions in remote chats require verified owner/admin human evidence."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "list_contexts",
+                        "bind_context",
+                        "unbind_context",
+                        "mute_channel",
+                        "unmute_channel",
+                        "add_deny",
+                        "remove_deny",
+                        "list_policies",
+                    ],
+                },
+                "query": {"type": "string", "description": "Optional filter for list_contexts."},
+                "context_id": {"type": "string", "description": "Logical context ID for bind_context (lowercase a-z0-9._-)."},
+                "display_name": {"type": "string", "description": "Human-friendly display name for the logical context."},
+                "aliases": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional aliases for disambiguation across channels.",
+                },
+                "chat_id": {"type": "string", "description": "Optional target channel ID (local/P2P admin only; group chats always target themselves)."},
+                "kind": {"type": "string", "enum": ["deny_keyword", "deny_pattern"], "description": "Rule kind for add_deny/remove_deny."},
+                "value": {"type": "string", "description": "Keyword or regex pattern for add_deny/remove_deny."},
+                "evidence": {
+                    "type": "object",
+                    "properties": {
+                        "quote": {"type": "string", "description": "Exact substring from the admin user message requesting this policy change."},
+                        "entry": {"type": "string", "description": "Optional message entry ID if known."},
+                    },
+                },
+                "_binding": {
+                    "type": "string",
+                    "description": "Internal adapter-injected session binding handle. Do not fabricate.",
+                },
+            },
+            "required": ["action"],
         },
     },
 ]
@@ -158,7 +207,7 @@ class StdioMcpServer:
 
         live_msgs: tuple[dict[str, Any], ...] = ()
         cur_turn_key: str | None = None
-        if tool_name == "memory" and str(arguments.get("action") or "").lower() == "put":
+        if (tool_name == "memory" and str(arguments.get("action") or "").lower() == "put") or tool_name == "memory_policy":
             tpath = str(bound.get("transcript_path") or "")
             if tpath:
                 tail = read_agy_live_tail(tpath, max_messages=20)
@@ -201,7 +250,7 @@ class StdioMcpServer:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "btw-memory", "version": "0.2.0"},
+                    "serverInfo": {"name": "btw-memory", "version": "0.3.0"},
                 },
             }
 
@@ -216,7 +265,7 @@ class StdioMcpServer:
             raw_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
             meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
 
-            if tool_name not in ("memory", "session_search"):
+            if tool_name not in ("memory", "session_search", "memory_policy"):
                 return {
                     "jsonrpc": "2.0",
                     "id": rid,
@@ -240,8 +289,10 @@ class StdioMcpServer:
             clean_args = {k: v for k, v in raw_args.items() if k != "_binding"}
             if tool_name == "memory":
                 result = execute_memory_tool(self.store, ctx, clean_args)
-            else:
+            elif tool_name == "session_search":
                 result = execute_session_search(self.store, ctx, clean_args)
+            else:
+                result = execute_policy_tool(self.store, ctx, clean_args)
 
             return {
                 "jsonrpc": "2.0",

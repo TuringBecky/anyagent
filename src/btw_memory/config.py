@@ -28,6 +28,7 @@ class ReviewConfig:
     max_input_tokens: int = 12000
     max_output_tokens: int = 800
     lease_seconds: int = 120
+    auto_consolidate_interval_hours: int = 0  # 0 = off; >0 = lazy background consolidation every N hours
     explicit_http: ReviewExplicitConfig = field(default_factory=ReviewExplicitConfig)
 
 
@@ -46,8 +47,25 @@ class ArchiveConfig:
     registered_workspaces: tuple[str, ...] = ()
 
 
+PRIVACY_PRESETS: dict[str, tuple[str, ...]] = {
+    "none": (),
+    "workplace": (
+        "salary",
+        "compensation",
+        "performance review",
+        "薪酬",
+        "薪资",
+        "绩效",
+        "晋升",
+        "报销",
+        "离职补偿",
+    ),
+}
+
+
 @dataclass(frozen=True)
 class PrivacyConfig:
+    preset: str = "none"  # "none" | "workplace"
     deny_keywords: tuple[str, ...] = ()
     deny_patterns: tuple[str, ...] = ()
 
@@ -56,8 +74,11 @@ class PrivacyConfig:
 class ContextsConfig:
     # Map channel/chat_id -> logical context_id ("1 logical context x N channels x N people")
     channels: dict[str, str] = field(default_factory=dict)
-    # When true, group sessions cannot write workspace-wide `project` memories (use `context` or `chat` instead)
-    isolate_group_project_writes: bool = False
+    # "auto" | "true" | "false":
+    #   auto  = allow single-group/local, automatically isolate group writes when >=2 group chats or any context binding exists
+    #   true  = always block group writes to workspace-wide `project`
+    #   false = always allow group writes to `project`
+    isolate_group_project_writes: str = "auto"
 
 
 @dataclass(frozen=True)
@@ -98,6 +119,7 @@ interval_user_turns = 10
 route = "host_same_model" # host_same_model | explicit_http | disabled
 max_input_tokens = 12000
 max_output_tokens = 800
+auto_consolidate_interval_hours = 0 # set e.g. 24 for lazy daily consolidation without cron
 
 [review.explicit_http]
 api_format = "openai-responses"
@@ -119,18 +141,21 @@ excluded_projects = []
 registered_workspaces = []
 
 [privacy]
+# Optional preset: "none" (default) | "workplace" (common HR/compensation/performance keywords)
+preset = "none"
 # Case-insensitive keywords and regexes blocked from both memory writes and history archiving
+# You can also add/remove rules conversationally via memory_policy without editing this file.
 deny_keywords = []
 deny_patterns = []
 
 [contexts]
-# Set true for multi-project bots so group chats write to `context`/`chat` instead of workspace-wide `project`
-isolate_group_project_writes = false
+# "auto" (default): automatically isolates group `project` writes once >=2 groups or any context binding exists
+# "true" / "false" to override explicitly
+isolate_group_project_writes = "auto"
 
 [contexts.channels]
-# Map chat/channel IDs to shared logical context IDs, e.g.:
+# Static channel -> context mappings (optional; you can also bind conversationally in chat via memory_policy)
 # "oc_channel_1" = "proj_alpha"
-# "oc_channel_2" = "proj_alpha"
 
 [search]
 limit = 5
@@ -229,6 +254,7 @@ def load_config(home_override: str | Path | None = None, *, workspace: str | Pat
         max_input_tokens=max(500, int(rev_raw.get("max_input_tokens", 12000))),
         max_output_tokens=max(100, int(rev_raw.get("max_output_tokens", 800))),
         lease_seconds=max(15, int(rev_raw.get("lease_seconds", 120))),
+        auto_consolidate_interval_hours=max(0, int(rev_raw.get("auto_consolidate_interval_hours", 0))),
         explicit_http=explicit,
     )
 
@@ -248,8 +274,13 @@ def load_config(home_override: str | Path | None = None, *, workspace: str | Pat
     )
 
     priv_raw = raw.get("privacy", {}) if isinstance(raw.get("privacy"), dict) else {}
+    preset_name = str(priv_raw.get("preset", "none")).strip().lower()
+    if preset_name not in PRIVACY_PRESETS:
+        preset_name = "none"
+    merged_kw = tuple(dict.fromkeys((*PRIVACY_PRESETS[preset_name], *_str_tuple(priv_raw.get("deny_keywords")))))
     privacy = PrivacyConfig(
-        deny_keywords=_str_tuple(priv_raw.get("deny_keywords")),
+        preset=preset_name,
+        deny_keywords=merged_kw,
         deny_patterns=_str_tuple(priv_raw.get("deny_patterns")),
     )
 
@@ -260,9 +291,15 @@ def load_config(home_override: str | Path | None = None, *, workspace: str | Pat
         for k, v in ch_raw.items()
         if str(k).strip() and str(v).strip()
     }
+    raw_iso = ctx_raw.get("isolate_group_project_writes", "auto")
+    if isinstance(raw_iso, bool):
+        iso_mode = "true" if raw_iso else "false"
+    else:
+        s_iso = str(raw_iso).strip().lower()
+        iso_mode = s_iso if s_iso in ("auto", "true", "false") else "auto"
     contexts = ContextsConfig(
         channels=channels,
-        isolate_group_project_writes=bool(ctx_raw.get("isolate_group_project_writes", False)),
+        isolate_group_project_writes=iso_mode,
     )
 
     sea_raw = raw.get("search", {}) if isinstance(raw.get("search"), dict) else {}

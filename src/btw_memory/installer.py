@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import time
 from typing import Any
@@ -296,6 +297,39 @@ def _ensure_gitignore_entry(ws_root: Path, entry: str, *, apply: bool) -> dict[s
     return change
 
 
+def _detect_git_user_email(ws_real: str) -> str:
+    """Best-effort local/global git user.email detection to zero-config seed owner_emails."""
+    try:
+        cwd = ws_real if ws_real and os.path.isdir(ws_real) else None
+        proc = subprocess.run(
+            ["git", "config", "user.email"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return ""
+        email = proc.stdout.strip()
+        if "@" not in email or any(ch in email for ch in ("\n", "\r", '"', "'", " ")):
+            return ""
+        return email
+    except Exception:
+        return ""
+
+
+def _seed_owner_email_in_config(cfg_path: Path, email: str) -> bool:
+    if not email or not cfg_path.is_file():
+        return False
+    text = cfg_path.read_text(encoding="utf-8")
+    if "owner_emails = []" not in text:
+        return False
+    updated = text.replace("owner_emails = []", f"owner_emails = [{json.dumps(email)}]", 1)
+    cfg_path.write_text(updated, encoding="utf-8")
+    return True
+
+
 def setup_workspace(
     store: MemoryStore,
     *,
@@ -303,14 +337,22 @@ def setup_workspace(
     workspace: str | None,
     apply: bool,
 ) -> dict[str, Any]:
-    """One-command setup: init DB/config, update .gitignore (if local git repo), and install adapters."""
+    """One-command setup: init DB/config, auto-seed owner email, update .gitignore, and install adapters."""
     changes: list[dict[str, Any]] = []
     ws_real = os.path.realpath(os.path.expanduser(workspace)) if workspace else ""
 
+    cfg_path = store.cfg.home / "config.toml"
+    cfg_existed = cfg_path.is_file()
+    detected_email = "" if cfg_existed else _detect_git_user_email(ws_real)
+
     db_action = "reuse_db" if store.cfg.db_path.is_file() else "init_db"
     changes.append({"path": str(store.cfg.db_path), "action": db_action})
+    if not cfg_existed and detected_email:
+        changes.append({"path": str(cfg_path), "action": f"seed_owner_email:{detected_email}"})
     if apply:
         store.init_db(write_default_config=True)
+        if not cfg_existed and detected_email:
+            _seed_owner_email_in_config(cfg_path, detected_email)
 
     if ws_real:
         ws_path = Path(ws_real)

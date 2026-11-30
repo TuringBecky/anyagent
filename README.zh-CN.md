@@ -22,8 +22,8 @@
   4. **每 10 轮异步复盘**：仅在真实用户轮完成且达到间隔时入队，单次结构化请求补记前台遗漏事实，不阻塞主回复；未配置路由时安全降级为 `disabled_no_route`。
 - **可信写入与防冲突**：所有写入必须提供当前会话/分支的可验证原话证据（`evidence`），使用 `expected_rev` 乐观锁防覆盖；主动 `forget` 保留墓碑版本，防止后台复盘重放复活已删规则。
 - **零环境变量自动发现 & 按 Bot / 工作区隔离**：支持将 `.btw-memory/` 放在项目或 Bot 工作区根目录，进入目录即可直接运行 `btw-memory`，完全按工作区隔离、不污染全局环境；也支持 `--global` 全局模式。
-- **多人飞书群与多项目上下文隔离**：原生解析 Botmux `<sender>` / `<chatId>` / `<mentions>`，支持 `[contexts.channels]` 将多个群映射到同一逻辑上下文（`1 个逻辑项目 × N 个群 × N 人`），并可开启 `isolate_group_project_writes = true` 防止多项目 Bot 群聊误写全局 `project`；群聊绝不泄露私聊偏好与历史，拒收其他机器人（`sender type="app"`）写入。
-- **外部证据源接入、演进历史与人类可审导出**：提供 `btw-memory ingest-source` 统一导入会议纪要、文档评论、外部群消息（保留可点击 `source_url`）；自动记录 `memory_history`（`[active]` / `[superseded]` / `[forgotten]`）；支持 `[privacy]` 自定义敏感词硬拦截、`btw-memory export` 导出只读 Markdown 视图及 `btw-memory consolidate` 定时整合。
+- **多人飞书群与对话式策略治理（零手工改配置）**：原生解析 Botmux `<sender>` / `<chatId>` / `<mentions>`，支持通过 `memory_policy` 工具在对话中直接说“本群关联到 XX 需求”、“解除关联”、“这个群保持静默/恢复记忆”、“以后别记 XX 敏感词”（严格引擎层 Owner/Admin 鉴权 + 别名防分裂 + 当轮即时解锁跨群记忆）；`isolate_group_project_writes = "auto"` 在接入 ≥2 个群或任意上下文绑定后自动开启隔离；支持 `[privacy] preset = "workplace"` 与动态敏感词拦截；群聊绝不泄露私聊偏好与历史，拒收其他机器人（`sender type="app"`）写入。
+- **外部证据源接入、演进历史与人类可审导出**：提供 `btw-memory ingest-source` 统一导入会议纪要、文档评论、外部群消息（保留可点击 `source_url`）；自动记录 `memory_history`（`[active]` / `[superseded]` / `[forgotten]`）；支持 `btw-memory export` 导出只读 Markdown 视图，以及按需或懒周期触发（`auto_consolidate_interval_hours`）的 `btw-memory consolidate`。
 
 ---
 
@@ -94,9 +94,11 @@ btw-memory doctor                   # 查看 schema、FTS5、宿主适配器、�
 btw-memory context                  # 查看下次新会话将注入的记忆快照（可加 --context <ID>）
 btw-memory search --query "关键词"   # 检索当前项目的对话原话与外部导入证据
 btw-memory history --scope project  # 查看记忆的 active / superseded / forgotten 变更历史
+btw-memory policy list              # 查看动态群关联、静默群、敏感词规则与管理员列表
+btw-memory policy bind --chat-id oc_1 --context proj_alpha --name "Alpha" # CLI 绑定群到共享上下文
 btw-memory export --since-days 7    # 导出只读 Markdown 视图（当前事实 + 变更历史 + 近 7 天事件）
 btw-memory ingest-source < feed.jsonl # 导入外部证据源（会议纪要、文档评论、外部群聊等）
-btw-memory consolidate --since-hours 24 # 按时间窗执行离线整合（适合夜间定时任务）
+btw-memory consolidate --since-hours 24 # 按时间窗执行离线整合（或设 auto_consolidate_interval_hours 免 cron 触发）
 btw-memory review status            # 查看后台复盘任务与 token 统计
 btw-memory worker --once            # 手动消费待处理的后台复盘任务
 btw-memory purge-session --host pi --session <ID>  # 删除指定会话历史、索引及孤立记忆

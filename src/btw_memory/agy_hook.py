@@ -322,6 +322,7 @@ def handle_agy_open(store: MemoryStore, payload: dict[str, Any]) -> dict[str, An
             "private": False,
             "memory_tool_name": "memory (MCP server: btw-memory_memory)",
             "search_tool_name": "session_search (MCP server: btw-memory_memory)",
+            "policy_tool_name": "memory_policy (MCP server: btw-memory_memory)",
             "memory_tool_enabled": True,
         },
     )
@@ -345,11 +346,13 @@ def handle_agy_bind(store: MemoryStore, payload: dict[str, Any]) -> dict[str, An
     if tname == "call_mcp_tool":
         srv = str(targs.get("ServerName") or "")
         inner_tool = str(targs.get("ToolName") or "")
-        if ("btw-memory" in srv or "agent-memory" in srv) and inner_tool in ("memory", "session_search"):
+        if ("btw-memory" in srv or "agent-memory" in srv) and inner_tool in ("memory", "session_search", "memory_policy"):
             logical_tool = inner_tool
             is_lazy_wrapper = True
     elif any(tag in tname for tag in ("btw-memory", "btw_memory", "agent-memory", "agent_memory")):
-        if tname.endswith("_memory") or tname == "memory":
+        if tname.endswith("_memory_policy") or tname == "memory_policy":
+            logical_tool = "memory_policy"
+        elif tname.endswith("_memory") or tname == "memory":
             logical_tool = "memory"
         elif tname.endswith("_session_search") or tname == "session_search":
             logical_tool = "session_search"
@@ -467,8 +470,12 @@ def handle_agy_stop(store: MemoryStore, payload: dict[str, Any], *, spawn_worker
         },
     )
 
-    if spawn_worker and res.get("ok") and res.get("data", {}).get("enqueued_review"):
-        spawn_background_worker(store)
+    if spawn_worker and res.get("ok"):
+        rdata = res.get("data") or {}
+        if rdata.get("enqueued_review"):
+            spawn_background_worker(store)
+        if rdata.get("trigger_consolidate") and rdata.get("project"):
+            spawn_background_consolidate(store, str(rdata["project"]))
 
     return {"decision": "stop"}
 
@@ -483,6 +490,27 @@ def spawn_background_worker(store: MemoryStore) -> None:
         env["PYTHONPATH"] = f"{pkg_root}:{existing_pp}" if existing_pp else pkg_root
         subprocess.Popen(
             [sys.executable, "-m", "btw_memory.cli", "worker", "--once"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+    except OSError:
+        pass
+
+
+def spawn_background_consolidate(store: MemoryStore, project: str) -> None:
+    """Spawn a detached lazy consolidation process so turn settlement stays non-blocking."""
+    try:
+        env = os.environ.copy()
+        env["BTW_MEMORY_HOME"] = str(store.cfg.home)
+        pkg_root = str(Path(__file__).resolve().parent.parent)
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{pkg_root}:{existing_pp}" if existing_pp else pkg_root
+        since_h = max(24, int(store.cfg.review.auto_consolidate_interval_hours or 24))
+        subprocess.Popen(
+            [sys.executable, "-m", "btw_memory.cli", "consolidate", "--workspace", project, "--since-hours", str(since_h)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
