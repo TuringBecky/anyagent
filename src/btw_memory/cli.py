@@ -13,11 +13,12 @@ from typing import Any
 from . import __version__
 from .agy_hook import handle_agy_bind, handle_agy_open, handle_agy_stop, spawn_background_worker
 from .config import load_config
-from .ingest import ingest_turn_settled, render_snapshot, replay_pending_events, session_open
+from .export import export_memory_view
+from .ingest import ingest_external_source, ingest_turn_settled, render_snapshot, replay_pending_events, session_open
 from .installer import SUPPORTED_HOSTS, install_host, setup_workspace, teardown_workspace, uninstall_host
 from .mcp_server import StdioMcpServer
-from .project import ProjectResolutionError, resolve_project_root
-from .review import review_status, run_worker_once
+from .project import ProjectResolutionError, normalize_actor_id, resolve_context_id, resolve_project_root
+from .review import consolidate_recent, review_status, run_worker_once
 from .store import MemoryStore, check_fts5_trigram
 from .tools import ToolContext, execute_memory_tool, execute_session_search
 
@@ -47,16 +48,20 @@ def _cmd_doctor(store: MemoryStore, args: argparse.Namespace) -> int:
     sessions_count = 0
     messages_count = 0
     memories_count = 0
+    history_count = 0
     last_cursors: list[dict[str, Any]] = []
 
     if db_exists:
+        store.ensure_initialized()
         with store.read_conn() as con:
             schema_version = int(con.execute("PRAGMA user_version").fetchone()[0])
             sessions_count = int(con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
             messages_count = int(con.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
             memories_count = int(con.execute("SELECT COUNT(*) FROM memories WHERE value IS NOT NULL").fetchone()[0])
+            if schema_version >= 2:
+                history_count = int(con.execute("SELECT COUNT(*) FROM memory_history").fetchone()[0])
             rows = con.execute(
-                "SELECT host, native_id, project, chat_type, cursor, updated_ms FROM sessions ORDER BY updated_ms DESC LIMIT 5"
+                "SELECT host, native_id, project, chat_type, context_id, cursor, updated_ms FROM sessions ORDER BY updated_ms DESC LIMIT 5"
             ).fetchall()
             last_cursors = [dict(r) for r in rows]
 
@@ -92,7 +97,18 @@ def _cmd_doctor(store: MemoryStore, args: argparse.Namespace) -> int:
             "schema_version": schema_version,
             "fts5_ok": fts_ok,
             "fts5": fts_msg,
-            "counts": {"sessions": sessions_count, "messages": messages_count, "active_memories": memories_count},
+            "counts": {
+                "sessions": sessions_count,
+                "messages": messages_count,
+                "active_memories": memories_count,
+                "history_entries": history_count,
+            },
+            "policies": {
+                "mapped_channels": len(store.cfg.contexts.channels),
+                "isolate_group_project_writes": store.cfg.contexts.isolate_group_project_writes,
+                "privacy_deny_keywords": len(store.cfg.privacy.deny_keywords),
+                "privacy_deny_patterns": len(store.cfg.privacy.deny_patterns),
+            },
             "pending_spooled_events": pending_spools,
             "hosts": {"pi": pi_probe, "agy": agy_probe},
             "project_check": project_status,
@@ -115,6 +131,7 @@ def _cmd_context(store: MemoryStore, args: argparse.Namespace) -> int:
         project=project,
         chat_type=args.chat_type,
         chat_id=args.chat_id,
+        context_id=args.context,
         actor_id=args.actor or store.cfg.identity.local_actor_id,
     )
     if args.json:
@@ -136,9 +153,115 @@ def _cmd_search(store: MemoryStore, args: argparse.Namespace) -> int:
         project=project,
         chat_type=args.chat_type,
         chat_id=args.chat_id,
+        context_id=args.context,
         actor_id=args.actor or store.cfg.identity.local_actor_id,
     )
-    res = execute_session_search(store, ctx, {"query": args.query, "limit": args.limit})
+    res = execute_session_search(store, ctx, {"query": args.query, "limit": args.limit, "context_id": args.context})
+    _dump(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_ingest_source(store: MemoryStore, args: argparse.Namespace) -> int:
+    raw = sys.stdin.read().strip()
+    if not raw:
+        _dump({"ok": False, "error": {"code": "EMPTY_INPUT", "message": "provide JSON object or NDJSON lines on stdin"}})
+        return 2
+    payloads: list[dict[str, Any]] = []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            payloads = [parsed]
+        elif isinstance(parsed, list):
+            payloads = [p for p in parsed if isinstance(p, dict)]
+    except json.JSONDecodeError:
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                payloads.append(obj)
+
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for p in payloads:
+        r = ingest_external_source(store, p, workspace_override=args.workspace)
+        results.append(r)
+        if not r.get("ok"):
+            all_ok = False
+    out = results[0] if len(results) == 1 else {"ok": all_ok, "data": {"batches": len(results), "results": results}}
+    _dump(out)
+    return 0 if all_ok else 1
+
+
+def _cmd_history(store: MemoryStore, args: argparse.Namespace) -> int:
+    try:
+        project = resolve_project_root(args.workspace, store.cfg)
+    except ProjectResolutionError as exc:
+        _dump({"ok": False, "error": {"code": exc.code, "message": exc.message}})
+        return 2
+    ctx = ToolContext(
+        host="cli",
+        native_id="admin",
+        project=project,
+        chat_type=args.chat_type,
+        chat_id=args.chat_id,
+        context_id=args.context,
+        actor_id=args.actor or store.cfg.identity.local_actor_id,
+    )
+    res = execute_memory_tool(
+        store,
+        ctx,
+        {"action": "history", "scope": args.scope, "key": args.key, "limit": args.limit},
+    )
+    _dump(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_export(store: MemoryStore, args: argparse.Namespace) -> int:
+    try:
+        project = resolve_project_root(args.workspace, store.cfg)
+    except ProjectResolutionError as exc:
+        _dump({"ok": False, "error": {"code": exc.code, "message": exc.message}})
+        return 2
+    res = export_memory_view(
+        store,
+        project=project,
+        chat_type=args.chat_type,
+        chat_id=args.chat_id,
+        context_id=args.context,
+        actor_id=args.actor or store.cfg.identity.local_actor_id,
+        fmt=args.format,
+        since_days=args.since_days,
+        include_history=not args.no_history,
+    )
+    if args.output:
+        out_path = Path(os.path.expanduser(args.output))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        content = res["data"]["markdown"] if args.format == "markdown" else json.dumps(res["data"], indent=2, ensure_ascii=False) + "\n"
+        out_path.write_text(content, encoding="utf-8")
+        _dump({"ok": True, "data": {"written": str(out_path), "format": args.format}})
+        return 0
+    if args.format == "markdown":
+        sys.stdout.write(res["data"]["markdown"])
+    else:
+        _dump(res)
+    return 0
+
+
+def _cmd_consolidate(store: MemoryStore, args: argparse.Namespace) -> int:
+    try:
+        project = resolve_project_root(args.workspace, store.cfg)
+    except ProjectResolutionError as exc:
+        _dump({"ok": False, "error": {"code": exc.code, "message": exc.message}})
+        return 2
+    res = consolidate_recent(
+        store,
+        project=project,
+        context_id=args.context,
+        since_hours=args.since_hours,
+        reviewer_mode=args.reviewer,
+    )
     _dump(res)
     return 0 if res.get("ok") else 1
 
@@ -277,7 +400,12 @@ def _cmd_bridge(store: MemoryStore, args: argparse.Namespace) -> int:
                 else:
                     live_msgs = tuple(ctx_raw.get("live_messages") or ())
                     chat_type = str(ctx_raw.get("chat_type") or "local")
-                    from .project import normalize_actor_id
+                    chat_id = str(ctx_raw.get("chat_id") or "")
+                    context_id = resolve_context_id(
+                        store.cfg,
+                        chat_id=chat_id,
+                        explicit_context_id=str(ctx_raw.get("context_id") or ""),
+                    )
                     actor_id = (
                         ""
                         if chat_type == "group"
@@ -294,7 +422,8 @@ def _cmd_bridge(store: MemoryStore, args: argparse.Namespace) -> int:
                         native_id=str(ctx_raw.get("session") or ""),
                         project=project,
                         chat_type=chat_type,
-                        chat_id=str(ctx_raw.get("chat_id") or ""),
+                        chat_id=chat_id,
+                        context_id=context_id,
                         actor_id=actor_id,
                         private=False,
                         live_messages=live_msgs,
@@ -338,6 +467,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ctx.add_argument("--workspace", default=".", help="Workspace path (default: current directory)")
     sp_ctx.add_argument("--chat-type", default="local", choices=["local", "p2p", "group"])
     sp_ctx.add_argument("--chat-id", default="")
+    sp_ctx.add_argument("--context", default="", help="Optional logical context ID")
     sp_ctx.add_argument("--actor", default="")
     sp_ctx.add_argument("--json", action="store_true")
     sp_ctx.set_defaults(func=_cmd_context)
@@ -348,8 +478,43 @@ def build_parser() -> argparse.ArgumentParser:
     sp_search.add_argument("--limit", type=int, default=5)
     sp_search.add_argument("--chat-type", default="local", choices=["local", "p2p", "group"])
     sp_search.add_argument("--chat-id", default="")
+    sp_search.add_argument("--context", default="", help="Optional logical context filter")
     sp_search.add_argument("--actor", default="")
     sp_search.set_defaults(func=_cmd_search)
+
+    sp_ext = sub.add_parser("ingest-source", help="Ingest external evidence feeds (JSON/NDJSON on stdin) into SQLite + FTS5")
+    sp_ext.add_argument("--workspace", default=".", help="Workspace path (default: current directory)")
+    sp_ext.set_defaults(func=_cmd_ingest_source)
+
+    sp_hist = sub.add_parser("history", help="Inspect active/superseded/forgotten memory revision history")
+    sp_hist.add_argument("--workspace", default=".", help="Workspace path (default: current directory)")
+    sp_hist.add_argument("--scope", default="project", choices=["user", "project", "context", "chat"])
+    sp_hist.add_argument("--key", default="")
+    sp_hist.add_argument("--limit", type=int, default=20)
+    sp_hist.add_argument("--chat-type", default="local", choices=["local", "p2p", "group"])
+    sp_hist.add_argument("--chat-id", default="")
+    sp_hist.add_argument("--context", default="")
+    sp_hist.add_argument("--actor", default="")
+    sp_hist.set_defaults(func=_cmd_history)
+
+    sp_exp = sub.add_parser("export", help="Export read-only Markdown or JSON memory & history view from SQLite")
+    sp_exp.add_argument("--workspace", default=".", help="Workspace path (default: current directory)")
+    sp_exp.add_argument("--format", default="markdown", choices=["markdown", "json"])
+    sp_exp.add_argument("--chat-type", default="local", choices=["local", "p2p", "group"])
+    sp_exp.add_argument("--chat-id", default="")
+    sp_exp.add_argument("--context", default="")
+    sp_exp.add_argument("--actor", default="")
+    sp_exp.add_argument("--since-days", type=int, default=0, help="Include recent archived events from last N days")
+    sp_exp.add_argument("--no-history", action="store_true", help="Exclude superseded/forgotten history section")
+    sp_exp.add_argument("--output", default="", help="Optional output file path (stdout if omitted)")
+    sp_exp.set_defaults(func=_cmd_export)
+
+    sp_cons = sub.add_parser("consolidate", help="Run scheduled/on-demand consolidation over recent messages and external sources")
+    sp_cons.add_argument("--workspace", default=".", help="Workspace path (default: current directory)")
+    sp_cons.add_argument("--context", default="", help="Optional logical context filter")
+    sp_cons.add_argument("--since-hours", type=int, default=24, help="Lookback window in hours (default: 24)")
+    sp_cons.add_argument("--reviewer", default="auto", choices=["auto", "fake", "explicit_http"])
+    sp_cons.set_defaults(func=_cmd_consolidate)
 
     sp_rev = sub.add_parser("review", help="Review queue inspection")
     rev_sub = sp_rev.add_subparsers(dest="review_cmd", required=True)

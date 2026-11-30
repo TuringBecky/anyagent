@@ -16,7 +16,12 @@ from typing import Any, Iterator
 from .config import Config, DEFAULT_CONFIG_TOML, ensure_home_dirs
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+MIGRATIONS: tuple[tuple[int, str], ...] = (
+    (1, "001_init.sql"),
+    (2, "002_v2_contexts_history_sources.sql"),
+)
 
 
 def now_ms() -> int:
@@ -71,7 +76,7 @@ class MemoryStore:
 
         existed = self.cfg.db_path.exists()
         with self.connect() as con:
-            cur_ver = con.execute("PRAGMA user_version").fetchone()[0]
+            cur_ver = int(con.execute("PRAGMA user_version").fetchone()[0])
             if cur_ver < SCHEMA_VERSION:
                 if existed and cur_ver > 0:
                     bak = self.cfg.home / f"state.db.bak.v{cur_ver}.{now_ms()}"
@@ -80,10 +85,11 @@ class MemoryStore:
                         os.chmod(bak, 0o600)
                     except OSError:
                         pass
-                con.executescript(_read_migration_sql("001_init.sql"))
-                con.execute("PRAGMA journal_mode = WAL")
-            else:
-                con.execute("PRAGMA journal_mode = WAL")
+                for ver, fname in MIGRATIONS:
+                    if cur_ver < ver:
+                        con.executescript(_read_migration_sql(fname))
+                        cur_ver = ver
+            con.execute("PRAGMA journal_mode = WAL")
 
         try:
             os.chmod(self.cfg.db_path, 0o600)
@@ -152,23 +158,81 @@ class MemoryStore:
         project: str,
         chat_type: str = "local",
         chat_id: str = "",
+        context_id: str = "",
         actor_id: str = "owner",
         visibility: str | None = None,
     ) -> sqlite3.Row:
         sid = self.make_sid(host, native_id, project)
         row = con.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
         if row is not None:
+            if context_id and not row["context_id"]:
+                con.execute(
+                    "UPDATE sessions SET context_id = ?, updated_ms = ? WHERE id = ?",
+                    (context_id, now_ms(), sid),
+                )
+                row = con.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
             return row
-        vis = visibility or ("group" if chat_type == "group" else "private_actor")
+        if visibility:
+            vis = visibility
+        elif context_id and chat_type == "group":
+            vis = "context"
+        elif chat_type == "group":
+            vis = "group"
+        else:
+            vis = "private_actor"
         ts = now_ms()
         con.execute(
             """
-            INSERT INTO sessions(id, host, native_id, project, chat_type, chat_id, actor_id, visibility, cursor, purged, created_ms, updated_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)
+            INSERT INTO sessions(
+              id, host, native_id, project, chat_type, chat_id, context_id, actor_id, visibility, cursor, purged, created_ms, updated_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)
             """,
-            (sid, host, native_id, project, chat_type, chat_id, actor_id, vis, ts, ts),
+            (sid, host, native_id, project, chat_type, chat_id, context_id, actor_id, vis, ts, ts),
         )
         return con.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+
+    def record_memory_history(
+        self,
+        con: sqlite3.Connection,
+        *,
+        scope_id: str,
+        key: str,
+        rev: int,
+        value: str | None,
+        status: str,
+        source_id: int | None,
+        source_host: str | None,
+        source_session: str | None,
+        source_entry: str | None,
+        source_url: str | None,
+        updated_ms: int,
+    ) -> None:
+        """Record revision lineage and mark any earlier active revisions as superseded."""
+        if status in ("active", "forgotten"):
+            con.execute(
+                "UPDATE memory_history SET status = 'superseded' WHERE scope_id = ? AND key = ? AND status = 'active' AND rev < ?",
+                (scope_id, key, rev),
+            )
+        con.execute(
+            """
+            INSERT OR REPLACE INTO memory_history(
+              scope_id, key, rev, value, status, source_id, source_host, source_session, source_entry, source_url, updated_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                scope_id,
+                key,
+                rev,
+                value,
+                status,
+                source_id,
+                source_host,
+                source_session,
+                source_entry,
+                source_url or "",
+                updated_ms,
+            ),
+        )
 
     def rebuild_fts(self) -> dict[str, Any]:
         with self.write_tx() as con:
@@ -195,13 +259,28 @@ class MemoryStore:
                     msg_ids,
                 ).fetchall()
                 for m in mem_rows:
+                    new_rev = int(m["rev"]) + 1
                     con.execute(
                         """
                         UPDATE memories
-                        SET value = NULL, rev = ?, source_id = NULL, updated_ms = ?
+                        SET value = NULL, rev = ?, source_id = NULL, source_url = NULL, updated_ms = ?
                         WHERE scope_id = ? AND key = ?
                         """,
-                        (m["rev"] + 1, ts, m["scope_id"], m["key"]),
+                        (new_rev, ts, m["scope_id"], m["key"]),
+                    )
+                    self.record_memory_history(
+                        con,
+                        scope_id=m["scope_id"],
+                        key=m["key"],
+                        rev=new_rev,
+                        value=None,
+                        status="forgotten",
+                        source_id=None,
+                        source_host=host,
+                        source_session=native_id,
+                        source_entry="session_purged",
+                        source_url="",
+                        updated_ms=ts,
                     )
                     invalidated += 1
 

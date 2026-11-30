@@ -6,9 +6,10 @@ When a bot workspace runs inside a multi-user IM group (such as Feishu/Lark via 
 
 | Session Type | Opening Snapshot | `memory(scope=...)` Writes | `session_search` Visibility |
 | :--- | :--- | :--- | :--- |
-| **Local CLI** (`chat_type=local`) | `user:<owner>` + `project` | `user:<owner>`, `project` | Own private + group + shared sessions in this project |
-| **P2P DM** (`chat_type=p2p`) | `user:<sender>` + `project` | `user:<sender>`, `project` | Only `<sender>`'s own P2P + group + shared sessions |
-| **Multi-User Group** (`chat_type=group`) | **`project` + `chat:<chat_id>` only** (no `user:*` injected by default) | `project`, `chat:<chat_id>`, or `user:<authentic_human_sender>` | **Only `chat_id = current_chat_id` or `shared`** — never any user's P2P DM or local sessions |
+| **Local CLI** (`chat_type=local`) | `user:<owner>` + `project` (+ `context` if specified) | `user:<owner>`, `project`, `context` | Own private + context + group + shared sessions in this project |
+| **P2P DM** (`chat_type=p2p`) | `user:<sender>` + `project` | `user:<sender>`, `project`, `context` | Only `<sender>`'s own P2P + context + group + shared sessions |
+| **Multi-User Group (mapped to `context_id`)** | **`project` + `context:<context_id>` + `chat:<chat_id>`** (no `user:*`) | `context`, `chat`, `user:<human_sender>` (`project` blocked when `isolate_group_project_writes = true`) | **Only `context_id = current_context_id`, `chat_id = current_chat_id`, or `shared`** — never other contexts or P2P DMs |
+| **Multi-User Group (unmapped)** | **`project` + `chat:<chat_id>` only** (no `user:*`) | `chat`, `user:<human_sender>` (`project` optional) | **Only `chat_id = current_chat_id` or `shared`** — never any user's P2P DM or local sessions |
 
 ## 2. Authentic Speaker Attribution
 

@@ -129,3 +129,18 @@ def make_chat_scope(project: str, chat_id: str) -> str:
     if not project or not chat_id:
         raise ValueError("project and chat_id are required for chat scope")
     return f"chat:{project}:{chat_id}"
+
+
+def make_context_scope(project: str, context_id: str) -> str:
+    if not project or not context_id:
+        raise ValueError("project and context_id are required for context scope")
+    return f"ctx:{project}:{context_id}"
+
+
+def resolve_context_id(cfg: Config, *, chat_id: str = "", explicit_context_id: str = "") -> str:
+    """Resolve logical shared context_id from explicit tag or [contexts.channels] mapping."""
+    if explicit_context_id and explicit_context_id.strip():
+        return explicit_context_id.strip()
+    if chat_id and chat_id in cfg.contexts.channels:
+        return cfg.contexts.channels[chat_id]
+    return ""

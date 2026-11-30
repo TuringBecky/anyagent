@@ -20,7 +20,8 @@ Tell one coding agent *"This repo uses pnpm because CI checks pnpm-lock.yaml."* 
 | **Hermes-aligned behavior** | On-the-spot `memory` tool (no need to say "remember this"), frozen session-start snapshot (prompt-cache friendly), FTS5 full-text + `<3`-char CJK fallback (`session_search`), and optional async background review every 10 user turns. |
 | **Evidence-first & conflict-safe** | Every memory write is verified against the current trusted session branch, protected by `expected_rev` optimistic locking, character budgets, secret filtering, and tombstone anti-resurrection. |
 | **Workspace or global isolation** | Auto-discovers `<workspace>/.btw-memory/` with **zero environment variables**, or uses `~/.btw-memory/` globally. Ideal for per-bot / per-project isolation. |
-| **Multi-user group chat safe** | Native Botmux `<sender>` / `<chatId>` attribution: private DM preferences and history never leak into group chats; non-human bot messages (`sender type="app"`) cannot pollute human memory. |
+| **Multi-user & multi-context safe** | Native Botmux `<sender>` / `<chatId>` attribution + `[contexts.channels]` (`1 logical context × N channels × N people`): private DM preferences and history never leak into group chats; non-human bot messages (`sender type="app"`) are rejected; custom `[privacy]` deny-lists block sensitive categories end-to-end. |
+| **External feeds & revision history** | Unified `btw-memory ingest-source` (channels, meeting minutes, doc comments with clickable `source_url`), full `[active]`/`[superseded]`/`[forgotten]` revision history (`memory(action="history")`), read-only Markdown `export`, and time-window `consolidate`. |
 
 ### Supported Agent CLIs
 
@@ -98,9 +99,13 @@ Once inside a configured workspace, **`btw-memory` auto-discovers `.btw-memory/`
 ```bash
 cd /path/to/your-project
 
-btw-memory doctor                   # Schema, FTS5, host adapters, review queue & route status
+btw-memory doctor                   # Schema, FTS5, host adapters, policies, review queue & route status
 btw-memory context                  # Preview the frozen snapshot injected at session start
-btw-memory search --query "pnpm"    # Full-text search archived conversations in this project
+btw-memory search --query "pnpm"    # Full-text search archived conversations & ingested external feeds
+btw-memory history --scope project  # Inspect active / superseded / forgotten revision lineage
+btw-memory export --since-days 7    # Export read-only Markdown digest (memories + history + events)
+btw-memory ingest-source < feed.jsonl # Ingest external evidence (meetings, doc comments, channels)
+btw-memory consolidate --since-hours 24 # Run scheduled/on-demand consolidation over recent activity
 btw-memory review status            # Inspect background review jobs and token totals
 btw-memory worker --once            # Manually drain pending background review jobs
 btw-memory purge-session --host pi --session <ID>  # Delete a session, its FTS rows, and sole-source facts

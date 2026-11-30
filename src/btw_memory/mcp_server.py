@@ -18,15 +18,15 @@ TOOLS_SPEC = [
     {
         "name": "memory",
         "description": (
-            "Save, list, update, or forget long-term verified user preferences or project/group conventions. "
+            "Save, list, update, forget, or inspect revision history of verified long-term preferences and shared conventions. "
             "Do not store temporary one-off requests, guesses, or credentials. "
             "Always provide evidence.quote (and optional evidence.entry) from the current conversation when action='put'."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["put", "list", "forget"]},
-                "scope": {"type": "string", "enum": ["user", "project", "chat"]},
+                "action": {"type": "string", "enum": ["put", "list", "forget", "history"]},
+                "scope": {"type": "string", "enum": ["user", "project", "context", "chat"]},
                 "key": {
                     "type": "string",
                     "description": "Stable lowercase dotted key, e.g. package.manager or output.report_order.",
@@ -35,6 +35,10 @@ TOOLS_SPEC = [
                 "expected_rev": {
                     "type": "integer",
                     "description": "0 to create a new key; current rev from snapshot or memory(list) to update/forget.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max history rows to return when action='history' (default 20, max 50).",
                 },
                 "evidence": {
                     "type": "object",
@@ -54,15 +58,16 @@ TOOLS_SPEC = [
     {
         "name": "session_search",
         "description": (
-            "Search archived conversation history in the current project (full-text FTS5 query or around_entry window). "
-            "Use when the user asks about prior decisions, reasons, or 'last time'."
+            "Search archived conversation and ingested external evidence history in the current project "
+            "(full-text FTS5 query or around_entry window). Use when asked about prior decisions, reasons, or 'last time'."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Literal search keywords (Chinese or English)."},
                 "limit": {"type": "integer", "description": "Max hits (default 5, max 5)."},
-                "host": {"type": "string", "description": "Host name for around_entry mode (e.g. pi or agy)."},
+                "context_id": {"type": "string", "description": "Optional logical context filter (local/P2P sessions only)."},
+                "host": {"type": "string", "description": "Host name for around_entry mode (e.g. pi, agy, ext:meeting)."},
                 "session": {"type": "string", "description": "Session ID for around_entry mode."},
                 "around_entry": {"type": "string", "description": "Entry ID to fetch surrounding messages around."},
                 "window": {"type": "integer", "description": "Messages before/after around_entry (default 2, max 5)."},
@@ -138,6 +143,7 @@ class StdioMcpServer:
                     "transcript_path": tpath,
                     "chat_type": row["chat_type"],
                     "chat_id": row["chat_id"],
+                    "context_id": row["context_id"],
                     "actor_id": row["actor_id"],
                 }
 
@@ -168,6 +174,7 @@ class StdioMcpServer:
             project=str(bound["project"]),
             chat_type=str(bound.get("chat_type") or "local"),
             chat_id=str(bound.get("chat_id") or ""),
+            context_id=str(bound.get("context_id") or ""),
             actor_id=str(bound.get("actor_id") or self.store.cfg.identity.local_actor_id),
             private=False,
             live_messages=live_msgs,
@@ -194,7 +201,7 @@ class StdioMcpServer:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "btw-memory", "version": "0.1.0"},
+                    "serverInfo": {"name": "btw-memory", "version": "0.2.0"},
                 },
             }
 

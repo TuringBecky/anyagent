@@ -1,4 +1,4 @@
-"""Configuration loader and defaults for agent-memory."""
+"""Configuration loader and defaults for btw-memory."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ class ReviewConfig:
 class BudgetConfig:
     user_chars: int = 1375
     project_chars: int = 2200
+    context_chars: int = 2000
     chat_chars: int = 1500
 
 
@@ -43,6 +44,20 @@ class ArchiveConfig:
     allow_tool_excerpts: bool = False
     excluded_projects: tuple[str, ...] = ()
     registered_workspaces: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PrivacyConfig:
+    deny_keywords: tuple[str, ...] = ()
+    deny_patterns: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ContextsConfig:
+    # Map channel/chat_id -> logical context_id ("1 logical context x N channels x N people")
+    channels: dict[str, str] = field(default_factory=dict)
+    # When true, group sessions cannot write workspace-wide `project` memories (use `context` or `chat` instead)
+    isolate_group_project_writes: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,6 +84,8 @@ class Config:
     review: ReviewConfig = field(default_factory=ReviewConfig)
     budgets: BudgetConfig = field(default_factory=BudgetConfig)
     archive: ArchiveConfig = field(default_factory=ArchiveConfig)
+    privacy: PrivacyConfig = field(default_factory=PrivacyConfig)
+    contexts: ContextsConfig = field(default_factory=ContextsConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
     identity: IdentityConfig = field(default_factory=IdentityConfig)
 
@@ -93,12 +110,27 @@ timeout_sec = 45
 [budgets]
 user_chars = 1375
 project_chars = 2200
+context_chars = 2000
 chat_chars = 1500
 
 [archive]
 allow_tool_excerpts = false
 excluded_projects = []
 registered_workspaces = []
+
+[privacy]
+# Case-insensitive keywords and regexes blocked from both memory writes and history archiving
+deny_keywords = []
+deny_patterns = []
+
+[contexts]
+# Set true for multi-project bots so group chats write to `context`/`chat` instead of workspace-wide `project`
+isolate_group_project_writes = false
+
+[contexts.channels]
+# Map chat/channel IDs to shared logical context IDs, e.g.:
+# "oc_channel_1" = "proj_alpha"
+# "oc_channel_2" = "proj_alpha"
 
 [search]
 limit = 5
@@ -204,6 +236,7 @@ def load_config(home_override: str | Path | None = None, *, workspace: str | Pat
     budgets = BudgetConfig(
         user_chars=max(200, int(bud_raw.get("user_chars", 1375))),
         project_chars=max(200, int(bud_raw.get("project_chars", 2200))),
+        context_chars=max(200, int(bud_raw.get("context_chars", 2000))),
         chat_chars=max(200, int(bud_raw.get("chat_chars", 1500))),
     )
 
@@ -212,6 +245,24 @@ def load_config(home_override: str | Path | None = None, *, workspace: str | Pat
         allow_tool_excerpts=bool(arc_raw.get("allow_tool_excerpts", False)),
         excluded_projects=tuple(os.path.realpath(os.path.expanduser(p)) for p in _str_tuple(arc_raw.get("excluded_projects"))),
         registered_workspaces=tuple(os.path.realpath(os.path.expanduser(p)) for p in _str_tuple(arc_raw.get("registered_workspaces"))),
+    )
+
+    priv_raw = raw.get("privacy", {}) if isinstance(raw.get("privacy"), dict) else {}
+    privacy = PrivacyConfig(
+        deny_keywords=_str_tuple(priv_raw.get("deny_keywords")),
+        deny_patterns=_str_tuple(priv_raw.get("deny_patterns")),
+    )
+
+    ctx_raw = raw.get("contexts", {}) if isinstance(raw.get("contexts"), dict) else {}
+    ch_raw = ctx_raw.get("channels", {}) if isinstance(ctx_raw.get("channels"), dict) else {}
+    channels = {
+        str(k).strip(): str(v).strip()
+        for k, v in ch_raw.items()
+        if str(k).strip() and str(v).strip()
+    }
+    contexts = ContextsConfig(
+        channels=channels,
+        isolate_group_project_writes=bool(ctx_raw.get("isolate_group_project_writes", False)),
     )
 
     sea_raw = raw.get("search", {}) if isinstance(raw.get("search"), dict) else {}
@@ -237,6 +288,8 @@ def load_config(home_override: str | Path | None = None, *, workspace: str | Pat
         review=review,
         budgets=budgets,
         archive=archive,
+        privacy=privacy,
+        contexts=contexts,
         search=search,
         identity=identity,
     )

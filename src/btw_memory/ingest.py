@@ -10,12 +10,15 @@ import time
 from typing import Any
 
 from .config import Config, ensure_home_dirs
-from .evidence import contains_secret, parse_botmux_message, synthetic_entry_id
+from .evidence import check_content_policy, parse_botmux_message, synthetic_entry_id
 from .project import (
     ProjectResolutionError,
     make_chat_scope,
+    make_context_scope,
     make_project_scope,
     make_user_scope,
+    normalize_actor_id,
+    resolve_context_id,
     resolve_project_root,
 )
 from .store import MemoryStore, now_ms
@@ -26,15 +29,38 @@ def build_resident_instructions(
     memory_tool_name: str = "memory",
     search_tool_name: str = "session_search",
     chat_type: str = "local",
+    context_id: str = "",
+    isolate_group_project_writes: bool = False,
     include_memory_rule: bool = True,
 ) -> str:
     if not include_memory_rule:
         return ""
-    scope_hint = (
-        "当前为多人飞书群聊：群体/项目约定使用 scope='project'（或本群专属规则用 scope='chat'），个人习惯用 scope='user'（仅绑定当前发言人，不写入其他机器人发言）。"
-        if chat_type == "group"
-        else "按用户（scope='user'）或项目（scope='project'）选择作用范围。"
-    )
+    if chat_type == "group":
+        if context_id and isolate_group_project_writes:
+            scope_hint = (
+                f"当前为多人协作群聊（绑定共享上下文 context='{context_id}'）："
+                "同一项目/主题的跨群共识使用 scope='context'，仅本群生效的规则使用 scope='chat'，"
+                "个人习惯使用 scope='user'（仅绑定当前发言人，不写入其他机器人发言）；"
+                "禁止在群聊内写入工作区全局 scope='project'。"
+            )
+        elif context_id:
+            scope_hint = (
+                f"当前为多人协作群聊（绑定共享上下文 context='{context_id}'）："
+                "该业务项目/主题的跨群共识优先使用 scope='context'，本群专属规则用 scope='chat'，"
+                "全局工作区通用规则用 scope='project'，个人习惯用 scope='user'（仅绑定当前发言人，不写入其他机器人发言）。"
+            )
+        elif isolate_group_project_writes:
+            scope_hint = (
+                "当前为多人协作群聊：本群规则使用 scope='chat'，个人习惯用 scope='user'（仅绑定当前发言人，不写入其他机器人发言）；"
+                "禁止在群聊内写入工作区全局 scope='project'。"
+            )
+        else:
+            scope_hint = (
+                "当前为多人协作群聊：群体/项目约定使用 scope='project'（或本群专属规则用 scope='chat'），"
+                "个人习惯用 scope='user'（仅绑定当前发言人，不写入其他机器人发言）。"
+            )
+    else:
+        scope_hint = "按用户（scope='user'）或项目（scope='project'）选择作用范围。"
     return (
         f"[btw-memory 规则]\n"
         f"遇到用户明确表达的长期偏好、对旧约定的纠正，或可由用户原话、工具结果证实的稳定环境事实，"
@@ -42,7 +68,7 @@ def build_resident_instructions(
         f"新事实与旧条目冲突时先确认已有键与 rev 再更新原条目，不并排保存两条矛盾规则。"
         f"只记有依据的事实，不从语气推测偏好，不保存临时要求（如“这次先用…”）、凭证或未验证的结论。"
         f"没有值得记的内容就继续当前任务。"
-        f"用户提到“上次”或追问依据时，用 `{search_tool_name}` 查原话；"
+        f"用户提到“上次”、追问依据或历史演进时，用 `{search_tool_name}` 查原话，或用 `{memory_tool_name}(action='history')` 查变更记录；"
         f"若原话未提及原因，明确说明只找到约定未找到原因，不得编造；旧偏好不能覆盖用户本次的明确要求。"
     )
 
@@ -53,6 +79,7 @@ def render_snapshot(
     project: str,
     chat_type: str = "local",
     chat_id: str = "",
+    context_id: str = "",
     actor_id: str = "owner",
     memory_tool_name: str = "memory",
     search_tool_name: str = "session_search",
@@ -61,11 +88,11 @@ def render_snapshot(
     """Render bounded, stable, fact-oriented snapshot from authoritative SQLite memories."""
     store.ensure_initialized()
     cfg = store.cfg
+    resolved_ctx = resolve_context_id(cfg, chat_id=chat_id, explicit_context_id=context_id)
     sections: list[str] = []
-    counts = {"user": 0, "project": 0, "chat": 0}
+    counts = {"user": 0, "project": 0, "context": 0, "chat": 0}
 
     with store.read_conn() as con:
-        # In multi-user group chats, do NOT inject private personal memories unless explicitly enabled
         include_user = bool(actor_id) and (chat_type != "group" or cfg.identity.group_inject_user_memory)
         if include_user:
             u_rows = con.execute(
@@ -87,8 +114,20 @@ def render_snapshot(
             lines = [f"- {r['key']} (rev={r['rev']}): {r['value']}" for r in p_rows]
             body = _truncate_lines(lines, cfg.budgets.project_chars)
             if body:
-                sections.append("## PROJECT FACTS (当前项目稳定约定，仅作背景事实)\n" + body)
+                sections.append("## PROJECT FACTS (当前工作区/项目稳定约定，仅作背景事实)\n" + body)
                 counts["project"] = len(p_rows)
+
+        if resolved_ctx:
+            ctx_rows = con.execute(
+                "SELECT key, value, rev FROM memories WHERE scope_id = ? AND value IS NOT NULL ORDER BY key ASC",
+                (make_context_scope(project, resolved_ctx),),
+            ).fetchall()
+            if ctx_rows:
+                lines = [f"- {r['key']} (rev={r['rev']}): {r['value']}" for r in ctx_rows]
+                body = _truncate_lines(lines, cfg.budgets.context_chars)
+                if body:
+                    sections.append(f"## CONTEXT FACTS (共享上下文 `{resolved_ctx}` 稳定事实，仅作背景事实)\n" + body)
+                    counts["context"] = len(ctx_rows)
 
         if chat_type == "group" and chat_id:
             c_rows = con.execute(
@@ -99,7 +138,7 @@ def render_snapshot(
                 lines = [f"- {r['key']} (rev={r['rev']}): {r['value']}" for r in c_rows]
                 body = _truncate_lines(lines, cfg.budgets.chat_chars)
                 if body:
-                    sections.append("## GROUP FACTS (当前飞书群约定，仅作背景事实)\n" + body)
+                    sections.append("## GROUP FACTS (当前群聊约定，仅作背景事实)\n" + body)
                     counts["chat"] = len(c_rows)
 
     parts: list[str] = []
@@ -109,6 +148,8 @@ def render_snapshot(
                 memory_tool_name=memory_tool_name,
                 search_tool_name=search_tool_name,
                 chat_type=chat_type,
+                context_id=resolved_ctx,
+                isolate_group_project_writes=cfg.contexts.isolate_group_project_writes,
                 include_memory_rule=True,
             )
         )
@@ -119,6 +160,7 @@ def render_snapshot(
     return {
         "project": project,
         "chat_type": chat_type,
+        "context_id": resolved_ctx,
         "actor_id": actor_id if chat_type != "group" else "",
         "counts": counts,
         "snapshot": text,
@@ -157,13 +199,17 @@ def session_open(store: MemoryStore, payload: dict[str, Any]) -> dict[str, Any]:
 
     chat_type = str(payload.get("chat_type") or "local").strip() or "local"
     chat_id = str(payload.get("chat_id") or "").strip()
+    context_id = resolve_context_id(
+        store.cfg,
+        chat_id=chat_id,
+        explicit_context_id=str(payload.get("context_id") or ""),
+    )
     sender_open_id = str(payload.get("sender_open_id") or "").strip()
     sender_email = str(payload.get("sender_email") or "").strip()
     raw_actor = str(payload.get("actor_id") or "").strip()
     if chat_type == "group":
         actor_id = ""
     else:
-        from .project import normalize_actor_id
         actor_id = normalize_actor_id(
             store.cfg,
             host_chat_type=chat_type,
@@ -171,7 +217,7 @@ def session_open(store: MemoryStore, payload: dict[str, Any]) -> dict[str, Any]:
             email=sender_email,
             raw_actor=raw_actor,
         )
-    visibility = "group" if chat_type == "group" else "private_actor"
+    visibility = "context" if (chat_type == "group" and context_id) else ("group" if chat_type == "group" else "private_actor")
 
     with store.write_tx() as con:
         sess = store.get_or_create_session(
@@ -181,12 +227,12 @@ def session_open(store: MemoryStore, payload: dict[str, Any]) -> dict[str, Any]:
             project=project,
             chat_type=chat_type,
             chat_id=chat_id,
+            context_id=context_id,
             actor_id=actor_id,
             visibility=visibility,
         )
         sid = sess["id"]
         purged = bool(sess["purged"])
-        # Save optional transcript_path inside cursor metadata if empty
         transcript_path = str(payload.get("transcript_path") or "").strip()
         if transcript_path:
             cur_obj = _load_cursor(sess["cursor"])
@@ -202,6 +248,7 @@ def session_open(store: MemoryStore, payload: dict[str, Any]) -> dict[str, Any]:
         project=project,
         chat_type=chat_type,
         chat_id=chat_id,
+        context_id=context_id,
         actor_id=actor_id,
         memory_tool_name=str(payload.get("memory_tool_name") or "memory"),
         search_tool_name=str(payload.get("search_tool_name") or "session_search"),
@@ -239,30 +286,32 @@ def sync_live_messages(
             if not store.cfg.archive.allow_tool_excerpts:
                 skipped += 1
                 continue
-        elif role not in ("user", "assistant"):
+        elif role not in ("user", "assistant", "external"):
             skipped += 1
             continue
 
         raw_text = str(msg.get("text") or "")
         parsed = parse_botmux_message(
             raw_text,
-            role,
+            "user" if role == "external" else role,
             store.cfg,
             default_chat_type=chat_type,
             default_actor_id=default_actor_id,
             explicit_sender_id=str(msg.get("sender_id") or ""),
             explicit_sender_name=str(msg.get("sender_name") or ""),
-            explicit_sender_type=str(msg.get("sender_type") or ""),
+            explicit_sender_type=str(msg.get("sender_type") or ("external" if role == "external" else "")),
             explicit_chat_id=chat_id,
         )
         body = parsed.clean_text
-        if not body or contains_secret(body):
+        allowed, _reject = check_content_policy(body, store.cfg)
+        if not body or not allowed:
             skipped += 1
             continue
 
         entry = str(msg.get("entry") or "").strip() or synthetic_entry_id(idx, role, body)
         parent = str(msg.get("parent") or "").strip() or None
         msg_turn_key = str(msg.get("turn_key") or turn_key or "").strip() or None
+        source_url = str(msg.get("source_url") or "").strip()
         msg_ts = int(msg.get("ts_ms") or ts)
 
         if role == "user" and parsed.sender_type == "user" and parsed.actor_id:
@@ -271,8 +320,8 @@ def sync_live_messages(
         res = con.execute(
             """
             INSERT OR IGNORE INTO messages(
-              sid, entry, parent, turn_key, role, sender_id, sender_name, sender_type, body, ts_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              sid, entry, parent, turn_key, role, sender_id, sender_name, sender_type, body, source_url, ts_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 sid,
@@ -284,6 +333,7 @@ def sync_live_messages(
                 parsed.sender_name,
                 parsed.sender_type,
                 body,
+                source_url,
                 msg_ts,
             ),
         )
@@ -352,6 +402,11 @@ def ingest_turn_settled(
             project=project,
             chat_type=chat_type,
             chat_id=chat_id,
+            context_id=resolve_context_id(
+                store.cfg,
+                chat_id=chat_id,
+                explicit_context_id=str(payload.get("context_id") or ""),
+            ),
             actor_id=actor_id,
             turn_key=turn_key,
             outcome=outcome,
@@ -389,6 +444,7 @@ def _ingest_turn_tx(
     project: str,
     chat_type: str,
     chat_id: str,
+    context_id: str,
     actor_id: str,
     turn_key: str,
     outcome: str,
@@ -405,23 +461,33 @@ def _ingest_turn_tx(
             project=project,
             chat_type=chat_type,
             chat_id=chat_id,
+            context_id=context_id,
             actor_id=actor_id,
         )
         sid = sess["id"]
         if sess["purged"]:
             return {"sid": sid, "ignored": True, "reason": "session_purged"}
 
-        # Upgrade session chat_type to group if newly observed
         effective_chat_type = sess["chat_type"]
         effective_chat_id = sess["chat_id"] or chat_id
+        effective_context_id = resolve_context_id(
+            store.cfg,
+            chat_id=effective_chat_id,
+            explicit_context_id=sess["context_id"] or context_id,
+        )
         if chat_type == "group" and effective_chat_type != "group":
+            vis = "context" if effective_context_id else "group"
             con.execute(
-                "UPDATE sessions SET chat_type = 'group', visibility = 'group', chat_id = ?, actor_id = '', updated_ms = ? WHERE id = ?",
-                (effective_chat_id, ts, sid),
+                "UPDATE sessions SET chat_type = 'group', visibility = ?, chat_id = ?, context_id = ?, actor_id = '', updated_ms = ? WHERE id = ?",
+                (vis, effective_chat_id, effective_context_id, ts, sid),
             )
             effective_chat_type = "group"
-        elif chat_id and not sess["chat_id"]:
-            con.execute("UPDATE sessions SET chat_id = ?, updated_ms = ? WHERE id = ?", (chat_id, ts, sid))
+        elif (chat_id and not sess["chat_id"]) or (effective_context_id and not sess["context_id"]):
+            vis = "context" if (effective_chat_type == "group" and effective_context_id) else sess["visibility"]
+            con.execute(
+                "UPDATE sessions SET chat_id = ?, context_id = ?, visibility = ?, updated_ms = ? WHERE id = ?",
+                (effective_chat_id, effective_context_id, vis, ts, sid),
+            )
 
         inserted, skipped, _ = sync_live_messages(
             store,
@@ -552,3 +618,114 @@ def replay_pending_events(store: MemoryStore) -> dict[str, Any]:
         except Exception:
             failed += 1
     return {"replayed": replayed, "failed": failed}
+
+
+def ingest_external_source(store: MemoryStore, payload: dict[str, Any], *, workspace_override: str = "") -> dict[str, Any]:
+    """Ingest external evidence feeds (channels, meetings, doc comments, notes) into SQLite + FTS5.
+
+    External records are indexed identically for session_search & consolidation without affecting interactive turn counts.
+    """
+    store.ensure_initialized()
+    if payload.get("private") is True:
+        return {"ok": True, "data": {"ignored": True, "reason": "private"}}
+
+    workspace = str(payload.get("workspace") or workspace_override or "").strip()
+    source = str(payload.get("source") or "external").strip()
+    source_id = str(payload.get("source_id") or payload.get("session") or "").strip()
+    items = payload.get("items") if isinstance(payload.get("items"), list) else []
+
+    if not source_id:
+        return {"ok": False, "error": {"code": "INVALID_EVENT", "message": "source_id is required"}}
+
+    try:
+        project = resolve_project_root(workspace, store.cfg)
+    except ProjectResolutionError as exc:
+        return {"ok": False, "error": {"code": exc.code, "message": exc.message}}
+
+    host = source if source.startswith("ext:") else f"ext:{source}"
+    chat_id = str(payload.get("chat_id") or "").strip()
+    context_id = resolve_context_id(
+        store.cfg,
+        chat_id=chat_id,
+        explicit_context_id=str(payload.get("context_id") or ""),
+    )
+
+    vis_req = str(payload.get("visibility") or "").strip()
+    if vis_req in ("context", "group", "shared", "private_actor"):
+        visibility = vis_req
+    elif context_id:
+        visibility = "context"
+    elif chat_id:
+        visibility = "group"
+    else:
+        visibility = "private_actor"
+
+    chat_type = "group" if visibility in ("context", "group") else "local"
+    actor_id = (
+        str(payload.get("actor_id") or store.cfg.identity.local_actor_id).strip()
+        if visibility == "private_actor"
+        else ""
+    )
+
+    normalized_items: list[dict[str, Any]] = []
+    default_url = str(payload.get("source_url") or "").strip()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        m = dict(item)
+        if not m.get("role"):
+            m["role"] = "external"
+        if not m.get("source_url") and default_url:
+            m["source_url"] = default_url
+        normalized_items.append(m)
+
+    with store.write_tx() as con:
+        sess = store.get_or_create_session(
+            con,
+            host=host,
+            native_id=source_id,
+            project=project,
+            chat_type=chat_type,
+            chat_id=chat_id,
+            context_id=context_id,
+            actor_id=actor_id,
+            visibility=visibility,
+        )
+        sid = sess["id"]
+        if sess["purged"]:
+            return {"ok": True, "data": {"sid": sid, "ignored": True, "reason": "session_purged"}}
+
+        inserted, skipped, _ = sync_live_messages(
+            store,
+            con,
+            sid=sid,
+            chat_type=chat_type,
+            chat_id=chat_id,
+            default_actor_id=actor_id,
+            messages=normalized_items,
+            turn_key=None,
+        )
+        con.execute("UPDATE sessions SET updated_ms = ? WHERE id = ?", (now_ms(), sid))
+
+    store.log_metric(
+        "external_ingest",
+        host=host,
+        sid=sid,
+        context_id=context_id,
+        visibility=visibility,
+        inserted=inserted,
+        skipped=skipped,
+    )
+    return {
+        "ok": True,
+        "data": {
+            "sid": sid,
+            "host": host,
+            "source_id": source_id,
+            "project": project,
+            "context_id": context_id,
+            "visibility": visibility,
+            "inserted": inserted,
+            "skipped": skipped,
+        },
+    }

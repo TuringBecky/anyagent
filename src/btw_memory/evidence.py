@@ -143,6 +143,34 @@ def contains_secret(text: str) -> bool:
     return False
 
 
+def matches_privacy_deny(text: str, cfg: Config | None) -> bool:
+    """Check configurable [privacy] deny_keywords and deny_patterns (case-insensitive)."""
+    if not text or cfg is None:
+        return False
+    low = text.lower()
+    for kw in cfg.privacy.deny_keywords:
+        if kw and kw.lower() in low:
+            return True
+    for pat_str in cfg.privacy.deny_patterns:
+        if not pat_str:
+            continue
+        try:
+            if re.search(pat_str, text, re.IGNORECASE):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+def check_content_policy(text: str, cfg: Config | None = None) -> tuple[bool, str]:
+    """Return (allowed, reject_code)."""
+    if contains_secret(text):
+        return False, "SECRET_REJECTED"
+    if matches_privacy_deny(text, cfg):
+        return False, "POLICY_REJECTED"
+    return True, ""
+
+
 def validate_memory_key(key: str) -> bool:
     return bool(key and len(key) <= 96 and KEY_PATTERN.match(key))
 
@@ -175,7 +203,7 @@ def verify_evidence_in_session(
     if not entry and not quote:
         return None
 
-    allowed_roles = ("user",) if scope == "user" else ("user", "tool_excerpt")
+    allowed_roles = ("user",) if scope == "user" else ("user", "tool_excerpt", "external")
     role_placeholders = ",".join("?" for _ in allowed_roles)
 
     params: list[Any] = [sid, *allowed_roles]
@@ -189,8 +217,8 @@ def verify_evidence_in_session(
             where.append("sender_id = ?")
             params.append(required_actor_id)
     else:
-        # In multi-user/bot groups, project/chat rules must come from human users (or verified tool_excerpt)
-        where.append("(role = 'tool_excerpt' OR sender_type = 'user')")
+        # In multi-user/bot groups, shared rules must come from human users, verified tool_excerpts, or external feeds
+        where.append("(role IN ('tool_excerpt', 'external') OR sender_type = 'user')")
 
     if entry:
         row = con.execute(

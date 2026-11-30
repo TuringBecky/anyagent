@@ -1,4 +1,4 @@
-# Per-bot isolated configuration for a multi-user Feishu/Lark group bot (e.g. via Botmux)
+# Per-bot isolated configuration for a multi-project / multi-user IM bot (e.g. PMO, oncall, or team assistant)
 # Place at <bot-workspace>/.btw-memory/config.toml
 
 [review]
@@ -10,7 +10,7 @@ max_output_tokens = 800
 
 [review.explicit_http]
 api_format = "openai-responses"
-base_url = "https://your-litellm-gateway.example.com/v1"
+base_url = "https://your-gateway.example.com/v1"
 model = "your-model-id"
 api_key_env = "BTW_MEMORY_REVIEW_API_KEY"
 api_key_file = "/path/to/bot-workspace/.btw-memory/review.key"
@@ -19,13 +19,28 @@ timeout_sec = 45
 [budgets]
 user_chars = 1375
 project_chars = 2200
+context_chars = 2000
 chat_chars = 1500
 
 [archive]
 allow_tool_excerpts = false
 excluded_projects = []
-# Non-git bot workspaces can be registered explicitly (or run `git init` in the workspace)
 registered_workspaces = []
+
+[privacy]
+# Block domain-sensitive categories from both memory writes and FTS5 archiving
+deny_keywords = ["salary", "compensation", "performance review", "薪酬", "绩效", "晋升", "报销"]
+deny_patterns = []
+
+[contexts]
+# Prevent group chats on a multi-project bot from mutating workspace-wide `project` scope
+isolate_group_project_writes = true
+
+[contexts.channels]
+# Map multiple channels belonging to the same initiative/project into one shared context:
+"oc_example_channel_1" = "proj_alpha"
+"oc_example_channel_2" = "proj_alpha"
+"oc_example_channel_3" = "proj_beta"
 
 [search]
 limit = 5
@@ -34,8 +49,7 @@ max_snippet_chars = 400
 
 [identity]
 local_actor_id = "owner"
-# Unify the bot owner's local CLI and P2P DM personal preferences
 owner_open_ids = ["on_example_owner_id"]
 owner_emails = ["alice@example.com"]
-# CRITICAL for multi-user groups: never inject private personal memories into shared group system prompts
+# Never inject private personal preferences into shared multi-user group prompts
 group_inject_user_memory = false

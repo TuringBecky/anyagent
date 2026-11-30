@@ -2,6 +2,16 @@
 
 All notable changes to `btw-memory` are documented in this file.
 
+## [0.2.0] - 2026-11-30
+
+### Added
+- **Logical context routing (`scope="context"` + `[contexts.channels]`)**: Map multiple chat channels to one shared logical context (`1 context × N channels × N people`) while keeping unrelated contexts and private DMs strictly isolated. Optional `isolate_group_project_writes = true` prevents group chats on multi-project bots from writing workspace-global `project` memories.
+- **External evidence ingestion (`btw-memory ingest-source`)**: Unified JSON/NDJSON ingestion for external feeds (passive channels, meeting minutes, document comments, issue trackers) into the same SQLite + FTS5 `trigram` index, preserving clickable `source_url` pointers without perturbing interactive turn counters.
+- **Configurable privacy deny-list (`[privacy] deny_keywords` / `deny_patterns`)**: Case-insensitive keyword and regex filtering enforced uniformly across interactive ingestion, external feeds, `memory(put)`, and background consolidation/review.
+- **Memory revision lineage (`memory_history` + `memory(action="history")` + `btw-memory history`)**: Full `[active]` / `[superseded]` / `[forgotten]` audit trail with `source_url` and `host:session:entry` citations.
+- **Human-auditable export & scheduled consolidation (`btw-memory export` / `btw-memory consolidate`)**: Derive read-only Markdown/JSON views from SQLite without splitting source of truth, and run time-window consolidation across recent sessions and external feeds.
+- Automatic, backup-protected schema migration `v1 → v2` (`002_v2_contexts_history_sources.sql`).
+
 ## [0.1.0] - 2026-11-30
 
 ### Added

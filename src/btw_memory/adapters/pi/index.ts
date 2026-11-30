@@ -422,18 +422,20 @@ export default function registerAgentMemoryExtension(pi: ExtensionAPI) {
     name: "memory",
     label: "Memory",
     description:
-      "Save, list, update, or forget verified long-term user preferences or project/group conventions. " +
+      "Save, list, update, forget, or inspect revision history of verified long-term user preferences or shared conventions. " +
       "Never save temporary one-off requests, guesses, or credentials. Always cite evidence.quote from current conversation on put.",
     parameters: Type.Object({
-      action: StringEnum(["put", "list", "forget"] as const, { description: "Operation to perform." }),
-      scope: StringEnum(["user", "project", "chat"] as const, {
-        description: "user for personal preferences, project for repo/bot conventions, chat for group-specific rules.",
+      action: StringEnum(["put", "list", "forget", "history"] as const, { description: "Operation to perform." }),
+      scope: StringEnum(["user", "project", "context", "chat"] as const, {
+        description:
+          "user for personal preferences, project for workspace conventions, context for multi-channel shared context, chat for single-group rules.",
       }),
       key: Type.Optional(Type.String({ description: "Stable lowercase dotted key, e.g. package.manager" })),
       value: Type.Optional(Type.String({ description: "Concise factual statement (required for put)." })),
       expected_rev: Type.Optional(
         Type.Integer({ description: "0 to create a new key; current rev from snapshot or list to update/forget." }),
       ),
+      limit: Type.Optional(Type.Integer({ description: "Max revision rows to return for action='history'." })),
       evidence: Type.Optional(
         Type.Object({
           quote: Type.Optional(Type.String({ description: "Exact substring from user message supporting this fact." })),
@@ -496,7 +498,8 @@ export default function registerAgentMemoryExtension(pi: ExtensionAPI) {
     parameters: Type.Object({
       query: Type.Optional(Type.String({ description: "Literal keyword query (Chinese or English)." })),
       limit: Type.Optional(Type.Integer({ description: "Max hits (default 5, max 5)." })),
-      host: Type.Optional(Type.String({ description: "Host name for around_entry mode (e.g. pi or agy)." })),
+      context_id: Type.Optional(Type.String({ description: "Optional logical context filter (local/P2P sessions only)." })),
+      host: Type.Optional(Type.String({ description: "Host name for around_entry mode (e.g. pi, agy, ext:meeting)." })),
       session: Type.Optional(Type.String({ description: "Session ID for around_entry mode." })),
       around_entry: Type.Optional(Type.String({ description: "Entry ID to fetch context around." })),
       window: Type.Optional(Type.Integer({ description: "Messages before/after anchor (default 2, max 5)." })),
