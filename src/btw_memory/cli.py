@@ -21,7 +21,7 @@ from .agy_hook import (
 from .config import load_config
 from .export import export_memory_view
 from .ingest import ingest_external_source, ingest_turn_settled, render_snapshot, replay_pending_events, session_open
-from .installer import SUPPORTED_HOSTS, install_host, setup_workspace, teardown_workspace, uninstall_host
+from .installer import SUPPORTED_HOSTS, _trae_home, install_host, setup_workspace, teardown_workspace, uninstall_host
 from .mcp_server import StdioMcpServer
 from .policy import (
     add_policy_rule,
@@ -38,6 +38,7 @@ from .project import ProjectResolutionError, normalize_actor_id, resolve_project
 from .review import consolidate_recent, review_status, run_worker_once
 from .store import MemoryStore, check_fts5_trigram
 from .tools import ToolContext, execute_memory_tool, execute_policy_tool, execute_session_search
+from .traecli_hook import handle_traecli_bind, handle_traecli_open, handle_traecli_stop
 
 
 def _dump(obj: Any) -> None:
@@ -125,6 +126,30 @@ def _cmd_doctor(store: MemoryStore, args: argparse.Namespace) -> int:
         "workspace_hooks": (Path(ws) / ".agents/plugins/btw-memory/hooks.json").is_file() if ws else False,
         "workspace_mcp": (Path(ws) / ".agents/plugins/btw-memory/mcp_config.json").is_file() if ws else False,
     }
+    trae_home = _trae_home()
+    trae_global_hooks = trae_home / "cli" / "hooks.json"
+    trae_global_toml = trae_home / "traecli.toml"
+    trae_ws_hooks = (Path(ws) / ".trae/cli/hooks.json") if ws else None
+    trae_ws_mcp = (Path(ws) / ".trae/mcp.json") if ws else None
+    traecli_probe: dict[str, Any] = {
+        "binary": shutil.which("traecli") or str(Path.home() / ".local/bin/traecli"),
+        "global_hooks": (
+            trae_global_hooks.is_file() and "hook traecli " in trae_global_hooks.read_text(encoding="utf-8", errors="ignore")
+        ),
+        "global_mcp_toml": (
+            trae_global_toml.is_file() and "[mcp_servers.btw-memory]" in trae_global_toml.read_text(encoding="utf-8", errors="ignore")
+        ),
+        "workspace_hooks": bool(
+            trae_ws_hooks is not None
+            and trae_ws_hooks.is_file()
+            and "hook traecli " in trae_ws_hooks.read_text(encoding="utf-8", errors="ignore")
+        ),
+        "workspace_mcp": bool(
+            trae_ws_mcp is not None
+            and trae_ws_mcp.is_file()
+            and '"btw-memory"' in trae_ws_mcp.read_text(encoding="utf-8", errors="ignore")
+        ),
+    }
 
     pending_spools = len(list(store.cfg.pending_dir.glob("*.json"))) if store.cfg.pending_dir.is_dir() else 0
     rev_stat = review_status(store) if db_exists else {"enabled": store.cfg.review.enabled, "route": store.cfg.review.route}
@@ -159,7 +184,7 @@ def _cmd_doctor(store: MemoryStore, args: argparse.Namespace) -> int:
                 "auto_consolidate_interval_hours": store.cfg.review.auto_consolidate_interval_hours,
             },
             "pending_spooled_events": pending_spools,
-            "hosts": {"pi": pi_probe, "agy": agy_probe},
+            "hosts": {"pi": pi_probe, "agy": agy_probe, "traecli": traecli_probe},
             "project_check": project_status,
             "last_cursors": last_cursors,
             "review": rev_stat,
@@ -548,6 +573,25 @@ def _cmd_hook_agy(store: MemoryStore, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_hook_traecli(store: MemoryStore, args: argparse.Namespace) -> int:
+    try:
+        payload = _read_stdin_json()
+        if args.event == "open":
+            out = handle_traecli_open(store, payload)
+        elif args.event == "bind":
+            out = handle_traecli_bind(store, payload)
+        elif args.event == "stop":
+            out = handle_traecli_stop(store, payload, spawn_worker=not args.no_spawn_worker)
+        else:
+            out = {}
+    except Exception as exc:
+        store.log_metric("traecli_hook_error", event=args.event, error=type(exc).__name__)
+        out = {}
+    sys.stdout.write(json.dumps(out, ensure_ascii=False))
+    sys.stdout.flush()
+    return 0
+
+
 def _cmd_bridge(store: MemoryStore, args: argparse.Namespace) -> int:
     """JSON stdin/stdout bridge for host extensions (e.g. Pi 1.7.0 TypeScript extension)."""
     try:
@@ -763,7 +807,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rebuild.set_defaults(func=_cmd_rebuild_fts)
 
     sp_setup = sub.add_parser("setup", help="One-command bootstrap: init DB/config + .gitignore + install host adapters")
-    sp_setup.add_argument("--hosts", default="pi,agy", help="Comma-separated hosts to install (default: pi,agy)")
+    sp_setup.add_argument("--hosts", default="pi,agy,traecli", help="Comma-separated hosts to install (default: pi,agy,traecli)")
     sp_setup.add_argument("--workspace", default=".", help="Target workspace directory (default: current directory)")
     sp_setup.add_argument("--global", dest="global_install", action="store_true", help="Install globally for current OS user instead of workspace-scoped")
     sp_setup.add_argument("--local-db", action="store_true", help="Store database in <workspace>/.btw-memory/ (default for workspace setup)")
@@ -773,7 +817,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_setup.set_defaults(func=_cmd_setup)
 
     sp_tear = sub.add_parser("teardown", help="One-command uninstall of host adapters (preserves state.db unless --purge-db)")
-    sp_tear.add_argument("--hosts", default="pi,agy", help="Comma-separated hosts to remove (default: pi,agy)")
+    sp_tear.add_argument("--hosts", default="pi,agy,traecli", help="Comma-separated hosts to remove (default: pi,agy,traecli)")
     sp_tear.add_argument("--workspace", default=".", help="Target workspace directory (default: current directory)")
     sp_tear.add_argument("--global", dest="global_install", action="store_true", help="Uninstall global adapters instead of workspace-scoped")
     sp_tear.add_argument("--purge-db", action="store_true", help="Also delete SQLite state.db")
@@ -781,15 +825,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp_tear.add_argument("--apply", action="store_true")
     sp_tear.set_defaults(func=_cmd_teardown)
 
-    sp_inst = sub.add_parser("install", help="Install Pi or Agy adapter (dry-run by default)")
-    sp_inst.add_argument("--host", required=True, choices=["pi", "agy"])
+    sp_inst = sub.add_parser("install", help="Install Pi, Agy, or TRAE CLI adapter (dry-run by default)")
+    sp_inst.add_argument("--host", required=True, choices=["pi", "agy", "traecli"])
     sp_inst.add_argument("--workspace", default=None, help="Install scoped to a specific workspace (recommended for bots)")
     sp_inst.add_argument("--dry-run", action="store_true")
     sp_inst.add_argument("--apply", action="store_true")
     sp_inst.set_defaults(func=_cmd_install)
 
-    sp_uninst = sub.add_parser("uninstall", help="Uninstall Pi or Agy adapter (preserves state.db unless --purge-db)")
-    sp_uninst.add_argument("--host", required=True, choices=["pi", "agy"])
+    sp_uninst = sub.add_parser("uninstall", help="Uninstall Pi, Agy, or TRAE CLI adapter (preserves state.db unless --purge-db)")
+    sp_uninst.add_argument("--host", required=True, choices=["pi", "agy", "traecli"])
     sp_uninst.add_argument("--workspace", default=None)
     sp_uninst.add_argument("--dry-run", action="store_true")
     sp_uninst.add_argument("--apply", action="store_true")
@@ -802,6 +846,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_hook_agy.add_argument("event", choices=["open", "bind", "stop"])
     sp_hook_agy.add_argument("--no-spawn-worker", action="store_true")
     sp_hook_agy.set_defaults(func=_cmd_hook_agy)
+    sp_hook_trae = hook_sub.add_parser("traecli", help="TRAE CLI hook translator")
+    sp_hook_trae.add_argument("event", choices=["open", "bind", "stop"])
+    sp_hook_trae.add_argument("--no-spawn-worker", action="store_true")
+    sp_hook_trae.set_defaults(func=_cmd_hook_traecli)
 
     sp_bridge = sub.add_parser("bridge", help="Host extension stdin/stdout JSON bridge")
     sp_bridge.add_argument("action", choices=["open", "ingest", "tool"])

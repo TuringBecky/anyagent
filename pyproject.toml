@@ -19,6 +19,7 @@ keywords = [
   "fts5",
   "pi-agent",
   "antigravity",
+  "traecli",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -55,6 +56,7 @@ btw_memory = [
   "migrations/*.sql",
   "adapters/pi/*.ts",
   "adapters/agy/*.md",
+  "adapters/traecli/*.md",
 ]
 
 [tool.pytest.ini_options]

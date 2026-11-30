@@ -12,6 +12,22 @@ from .ingest import _load_cursor
 from .project import ProjectResolutionError, resolve_project_root
 from .store import MemoryStore
 from .tools import ToolContext, execute_memory_tool, execute_policy_tool, execute_session_search
+from .traecli_hook import read_traecli_live_tail
+
+
+def _extract_meta_session_id(meta: dict[str, Any]) -> str:
+    """Extract authentic host-injected session/conversation ID from Agy or TRAE/Codex MCP _meta."""
+    for key in ("antigravity.google/conversation_id", "sessionId", "threadId"):
+        val = str(meta.get(key) or "").strip()
+        if val:
+            return val
+    turn_meta = meta.get("x-codex-turn-metadata")
+    if isinstance(turn_meta, dict):
+        for key in ("session_id", "thread_id"):
+            val = str(turn_meta.get(key) or "").strip()
+            if val:
+                return val
+    return ""
 
 
 TOOLS_SPEC = [
@@ -141,7 +157,7 @@ class StdioMcpServer:
                 self.pinned_project = ""
 
     def resolve_tool_context(self, tool_name: str, arguments: dict[str, Any], meta: dict[str, Any]) -> tuple[ToolContext | None, dict[str, Any] | None]:
-        meta_conv_id = str(meta.get("antigravity.google/conversation_id") or "").strip()
+        meta_conv_id = _extract_meta_session_id(meta)
         meta_artifacts = str(meta.get("antigravity.google/artifacts_dir") or "").strip()
         token = arguments.get("_binding")
 
@@ -163,30 +179,30 @@ class StdioMcpServer:
                     },
                 }
 
-        # Fallback to authentic host-injected _meta conversation_id matched against SessionStart DB row
+        # Fallback to authentic host-injected _meta session/conversation ID matched against SessionStart DB row
         if bound is None and meta_conv_id:
             self.store.ensure_initialized()
             with self.store.read_conn() as con:
                 if self.pinned_project:
                     row = con.execute(
-                        "SELECT * FROM sessions WHERE host = 'agy' AND native_id = ? AND project = ?",
+                        "SELECT * FROM sessions WHERE host IN ('agy', 'traecli') AND native_id = ? AND project = ? ORDER BY updated_ms DESC LIMIT 1",
                         (meta_conv_id, self.pinned_project),
                     ).fetchone()
                 else:
                     rows = con.execute(
-                        "SELECT * FROM sessions WHERE host = 'agy' AND native_id = ?",
+                        "SELECT * FROM sessions WHERE host IN ('agy', 'traecli') AND native_id = ?",
                         (meta_conv_id,),
                     ).fetchall()
                     row = rows[0] if len(rows) == 1 else None
             if row is not None:
                 cur = _load_cursor(row["cursor"])
                 tpath = str(cur.get("transcript_path") or "")
-                if not tpath and meta_artifacts:
+                if not tpath and row["host"] == "agy" and meta_artifacts:
                     cand = os.path.join(meta_artifacts, ".system_generated", "logs", "transcript_full.jsonl")
                     if os.path.isfile(cand):
                         tpath = cand
                 bound = {
-                    "host": "agy",
+                    "host": row["host"],
                     "native_id": row["native_id"],
                     "project": row["project"],
                     "transcript_path": tpath,
@@ -210,7 +226,10 @@ class StdioMcpServer:
         if (tool_name == "memory" and str(arguments.get("action") or "").lower() == "put") or tool_name == "memory_policy":
             tpath = str(bound.get("transcript_path") or "")
             if tpath:
-                tail = read_agy_live_tail(tpath, max_messages=20)
+                if bound["host"] == "traecli":
+                    tail = read_traecli_live_tail(tpath, max_messages=20)
+                else:
+                    tail = read_agy_live_tail(tpath, max_messages=20)
                 live_msgs = tuple(tail)
                 for m in reversed(tail):
                     if m.get("role") == "user" and m.get("turn_key"):

@@ -30,6 +30,7 @@ Tell one coding agent *"This repo uses pnpm because CI checks pnpm-lock.yaml."* 
 | :--- | :--- | :--- |
 | **Pi Agent** (`>= 1.7`) | Native TypeScript extension (`.pi/extensions/btw-memory/`) | Verified E2E |
 | **Antigravity CLI (`agy`)** (`>= 1.5`) | Native Workspace Plugin (`.agents/plugins/btw-memory/`: Hooks + stdio MCP) | Verified E2E |
+| **TRAE CLI (`traecli`)** (`>= 0.217`) | Native Hooks (`.trae/cli/hooks.json`) + MCP (`.trae/mcp.json` / `traecli.toml`) | Verified E2E |
 | **Claude Code / Codex CLI** | Standard `hook` / `mcp stdio` protocol ready | Planned ([adapter guide](docs/adapters.md)) |
 
 ---
@@ -74,10 +75,10 @@ pip install git+https://github.com/turingbecky/btw-memory.git
 cd /path/to/your-project
 
 # 1. Preview changes (dry-run by default)
-btw-memory setup --hosts pi,agy
+btw-memory setup --hosts pi,agy,traecli
 
-# 2. Apply: initializes .btw-memory/, updates .gitignore, installs Pi & Agy adapters
-btw-memory setup --hosts pi,agy --apply
+# 2. Apply: initializes .btw-memory/, updates .gitignore, installs Pi, Agy & TRAE CLI adapters
+btw-memory setup --hosts pi,agy,traecli --apply
 
 # 3. Verify health
 btw-memory doctor
@@ -86,8 +87,8 @@ btw-memory doctor
 ### Global setup (shared `~/.btw-memory/` across projects)
 
 ```bash
-btw-memory setup --global --hosts pi,agy --dry-run
-btw-memory setup --global --hosts pi,agy --apply
+btw-memory setup --global --hosts pi,agy,traecli --dry-run
+btw-memory setup --global --hosts pi,agy,traecli --apply
 btw-memory doctor
 ```
 
@@ -147,13 +148,13 @@ Uninstalling **always preserves your SQLite `state.db`** unless you explicitly p
 ```bash
 # 1. Remove adapters from a workspace (preserves .btw-memory/state.db)
 cd /path/to/your-project
-btw-memory teardown --hosts pi,agy --apply
+btw-memory teardown --hosts pi,agy,traecli --apply
 
 # 2. Remove btw-memory binary & installed files completely
 ./scripts/uninstall.sh
 
 # Or remove both workspace adapters and binary in one command:
-./scripts/uninstall.sh --workspace /path/to/your-project --hosts pi,agy
+./scripts/uninstall.sh --workspace /path/to/your-project --hosts pi,agy,traecli
 # Add --purge-data if you also want to delete state.db
 ```
 

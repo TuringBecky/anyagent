@@ -64,10 +64,10 @@ pip install git+https://github.com/turingbecky/btw-memory.git
 cd /path/to/your-workspace
 
 # 先预览将要改动的文件（默认 dry-run）
-btw-memory setup --hosts pi,agy
+btw-memory setup --hosts pi,agy,traecli
 
-# 确认无误后一键执行（初始化 .btw-memory/、写入 .gitignore、安装 Pi & Agy 适配器）
-btw-memory setup --hosts pi,agy --apply
+# 确认无误后一键执行（初始化 .btw-memory/、写入 .gitignore、安装 Pi / Agy / TRAE CLI 适配器）
+btw-memory setup --hosts pi,agy,traecli --apply
 
 # 健康检查
 btw-memory doctor
@@ -76,8 +76,8 @@ btw-memory doctor
 ### 2. 全局接入（当前系统用户所有项目共用 `~/.btw-memory/`）
 
 ```bash
-btw-memory setup --global --hosts pi,agy --dry-run
-btw-memory setup --global --hosts pi,agy --apply
+btw-memory setup --global --hosts pi,agy,traecli --dry-run
+btw-memory setup --global --hosts pi,agy,traecli --apply
 btw-memory doctor
 ```
 
@@ -136,10 +136,10 @@ api_key_file = "/path/to/.btw-memory/review.key" # 可选，建议 chmod 600
 ```bash
 # 仅移除某个工作区的适配器（保留 .btw-memory/state.db）
 cd /path/to/your-workspace
-btw-memory teardown --hosts pi,agy --apply
+btw-memory teardown --hosts pi,agy,traecli --apply
 
 # 一键彻底卸载 btw-memory 程序与工作区适配器
-./scripts/uninstall.sh --workspace /path/to/your-workspace --hosts pi,agy
+./scripts/uninstall.sh --workspace /path/to/your-workspace --hosts pi,agy,traecli
 # 如需连同数据库一起删除，追加 --purge-data
 ```
 

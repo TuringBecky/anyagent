@@ -5,8 +5,8 @@ set -euo pipefail
 # Usage:
 #   ./scripts/install.sh                                      # Install btw-memory into ~/.local/bin
 #   ./scripts/install.sh --link                               # Dev mode: symlink current checkout
-#   ./scripts/install.sh --workspace /path/to/repo --hosts pi,agy
-#   ./scripts/install.sh --global --hosts pi,agy
+#   ./scripts/install.sh --workspace /path/to/repo --hosts pi,agy,traecli
+#   ./scripts/install.sh --global --hosts pi,agy,traecli
 #   curl -fsSL https://raw.githubusercontent.com/turingbecky/btw-memory/main/scripts/install.sh | bash
 
 PREFIX="${BTW_MEMORY_PREFIX:-$HOME/.local/bin}"
@@ -32,7 +32,7 @@ Options:
   --ref REF            Git branch or tag to download with --repo (default: main)
   --workspace DIR      Also bootstrap a workspace (.btw-memory/ + adapters) after installing
   --global             Also bootstrap global user-level adapters (~/.btw-memory/) after installing
-  --hosts LIST         Comma-separated hosts for bootstrap (default when --workspace/--global: pi,agy)
+  --hosts LIST         Comma-separated hosts for bootstrap (default when --workspace/--global: pi,agy,traecli)
   --dry-run            Preview planned actions without modifying files
   -h, --help           Show this help message
 EOF
@@ -102,9 +102,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "[dry-run] mode:        download https://github.com/${REPO:-$DEFAULT_REPO}/archive/${REF}.tar.gz -> $INSTALL_DIR"
   fi
   if [ -n "$WORKSPACE" ]; then
-    echo "[dry-run] post-setup:  btw-memory setup --workspace $WORKSPACE --hosts ${HOSTS:-pi,agy} --apply"
+    echo "[dry-run] post-setup:  btw-memory setup --workspace $WORKSPACE --hosts ${HOSTS:-pi,agy,traecli} --apply"
   elif [ "$GLOBAL_SETUP" -eq 1 ]; then
-    echo "[dry-run] post-setup:  btw-memory setup --global --hosts ${HOSTS:-pi,agy} --apply"
+    echo "[dry-run] post-setup:  btw-memory setup --global --hosts ${HOSTS:-pi,agy,traecli} --apply"
   fi
   exit 0
 fi
@@ -159,9 +159,9 @@ fi
 
 # 3. Optional one-shot workspace or global setup
 if [ -n "$WORKSPACE" ]; then
-  "$PREFIX/btw-memory" setup --workspace "$WORKSPACE" --hosts "${HOSTS:-pi,agy}" --apply
+  "$PREFIX/btw-memory" setup --workspace "$WORKSPACE" --hosts "${HOSTS:-pi,agy,traecli}" --apply
 elif [ "$GLOBAL_SETUP" -eq 1 ]; then
-  "$PREFIX/btw-memory" setup --global --hosts "${HOSTS:-pi,agy}" --apply
+  "$PREFIX/btw-memory" setup --global --hosts "${HOSTS:-pi,agy,traecli}" --apply
 fi
 
 # 4. PATH guidance

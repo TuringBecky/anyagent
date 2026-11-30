@@ -2,6 +2,15 @@
 
 All notable changes to `btw-memory` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **TRAE CLI (`traecli`) first-class adapter**:
+  - Added `src/btw_memory/traecli_hook.py` and `btw-memory hook traecli (open|bind|stop)` supporting `SessionStart` (`additionalContext` snapshot injection), `PreToolUse` (`updatedInput._binding` injection), and `Stop` incremental rollout archiving (`event_msg` `item_completed` `UserMessage`/`AgentMessage` with `last_assistant_message` flush-race fallback).
+  - Extended `StdioMcpServer` (`mcp_server.py`) to cross-verify TRAE/Codex `_meta` (`sessionId`, `threadId`, `x-codex-turn-metadata.session_id`) and live-sync TRAE CLI rollouts for foreground `memory(put)` / `memory_policy` evidence verification.
+  - Added non-destructive workspace (`.trae/cli/hooks.json` + `.trae/mcp.json`) and global (`$TRAE_HOME/cli/hooks.json` + `$TRAE_HOME/traecli.toml`) install/uninstall, `setup`/`teardown` (`--hosts pi,agy,traecli`), and `btw-memory doctor` probes while preserving pre-existing user hooks, MCP servers, and `state.db`.
+  - Automatic zero-trace privacy enforcement for `traecli exec --ephemeral` (`transcript_path: null`).
+
 ## [0.3.0] - 2026-11-30
 
 ### Added

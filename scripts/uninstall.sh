@@ -9,7 +9,7 @@ PREFIX="${BTW_MEMORY_PREFIX:-$HOME/.local/bin}"
 INSTALL_DIR="${BTW_MEMORY_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/btw-memory}"
 WORKSPACE=""
 GLOBAL_TEARDOWN=0
-HOSTS="pi,agy"
+HOSTS="pi,agy,traecli"
 PURGE_DATA=0
 DRY_RUN=0
 
@@ -21,8 +21,8 @@ Options:
   --prefix DIR         Directory containing `btw-memory` symlinks (default: ~/.local/bin)
   --install-dir DIR    Install directory to remove (default: ~/.local/share/btw-memory)
   --workspace DIR      Also remove workspace adapters from DIR before uninstalling btw-memory
-  --global             Also remove global Pi/Agy adapters before uninstalling btw-memory
-  --hosts LIST         Comma-separated hosts to remove with --workspace/--global (default: pi,agy)
+  --global             Also remove global Pi/Agy/TRAE CLI adapters before uninstalling btw-memory
+  --hosts LIST         Comma-separated hosts to remove with --workspace/--global (default: pi,agy,traecli)
   --purge-data         Also delete SQLite state.db (off by default; memory data is preserved)
   --dry-run            Preview planned removals without modifying files
   -h, --help           Show this help message

@@ -5,12 +5,12 @@
 ## Data Flow
 
 ```text
-  Pi Agent (native TS extension)          Antigravity CLI (native Workspace Plugin)
-  ├─ session_start / before_agent_start   ├─ SessionStart  -> injectSteps (frozen snapshot)
-  ├─ native tools: memory, session_search ├─ PreToolUse    -> one-time _binding handle
-  └─ agent_end + agent_settled            ├─ MCP stdio     -> memory, session_search
-                    │                     └─ Stop          -> incremental transcript delta
-                    └──────────────────┬───────────────────┘
+  Pi Agent (TS ext)       Antigravity CLI (Plugin)      TRAE CLI (.trae/cli/hooks.json + MCP)
+  ├─ before_agent_start   ├─ SessionStart -> inject     ├─ SessionStart -> additionalContext
+  ├─ native tools         ├─ PreToolUse -> _binding     ├─ PreToolUse -> updatedInput._binding
+  └─ agent_settled        ├─ MCP stdio (3 tools)        ├─ MCP stdio (3 tools + _meta)
+                          └─ Stop -> transcript delta   └─ Stop -> rollout item_completed
+            └──────────────────────────┬──────────────────────────────┘
                                        ▼
                      btw-memory CLI / Bridge / MCP Server
                        (Pure Python 3.11+ stdlib, <30ms)
